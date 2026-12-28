@@ -191,7 +191,13 @@ def api_align_for_cut(job_id):
             return jsonify(error="cropped_file과 down_direction이 필요합니다"), 400
 
         mesh = trimesh.load(d / cropped_file, force="mesh", process=False)
-        aligned = align_for_manual_cut(mesh, down_direction=np.array(down_direction, dtype=np.float64))
+        # 워커가 크롭할 때 남긴 "확실한 발" 점들 -- 있으면 발바닥을 Y=0에 맞추고
+        # 그 아래로 딸려온 배경을 잘라낸다(예전 작업 폴더엔 없을 수 있음).
+        focus_path = d / "1a_focus_points.npy"
+        focus_points = np.load(focus_path) if focus_path.exists() else None
+        aligned = align_for_manual_cut(
+            mesh, down_direction=np.array(down_direction, dtype=np.float64), focus_points=focus_points,
+        )
 
         # 실제 절단은 이 고해상도 원본으로 한다.
         out_path = d / "3_aligned_for_cut.glb"

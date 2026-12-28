@@ -24,6 +24,8 @@ from .align import (
     DEFAULT_REFERENCE_LENGTH_MM,
     DEFAULT_TARGET_VERTICES,
     align_sole_down,
+    find_sole_level,
+    sole_down_frame,
     cut_at_height,
     decimate_mesh,
     find_floor_contact_mask,
@@ -31,6 +33,7 @@ from .align import (
     rest_on_floor,
     to_z_up,
 )
+from .crop import _remove_vertices
 from .branch_cut import pick_most_foot_like, suggest_neck_components
 from .finishing import keep_largest_component, postprocess_mesh
 from .geometry import measured_length
@@ -97,16 +100,42 @@ def align_for_manual_cut(
     cropped_mesh: trimesh.Trimesh,
     *,
     down_direction: np.ndarray,
+    focus_points: np.ndarray | None = None,
+    below_sole_margin_ratio: float = 0.015,
 ) -> trimesh.Trimesh:
     """마법사 3단계(절단 위치): 배경 파편을 지우고 발바닥 방향으로 정렬만
     한다(자르기/스케일은 다음 단계).
 
+    `focus_points`가 있으면 발바닥이 Y=0에 오도록 옮기고, 그보다 아래로
+    늘어진 배경 조각은 잘라낸다 -- 안 그러면 가장 낮은 배경이 "바닥"이 돼
+    발이 공중에 뜬다.
+
     Args:
         cropped_mesh: `crop_foot_mesh()`가 만든 크롭 결과.
         down_direction: 발바닥 방향(사람이 2단계에서 고른 후보).
+        focus_points: `crop_foot_mesh(return_focus_points=True)`가 준 "확실한
+            발" 점들(크롭 메쉬와 같은 좌표계).
+        below_sole_margin_ratio: 발바닥 아래로 이만큼(발 길이 대비)은 남긴다
+            (발바닥 높이 추정 오차로 뒷꿈치 끝이 깎이지 않게).
     """
     mesh, _, _ = keep_largest_component(cropped_mesh)
-    return align_sole_down(mesh, down_direction=down_direction)
+    aligned = align_sole_down(mesh, down_direction=down_direction)
+    if focus_points is None or len(focus_points) < 50:
+        return aligned
+
+    origin, axes = sole_down_frame(mesh, down_direction=down_direction)
+    sole_y = find_sole_level(aligned, focus_points=(np.asarray(focus_points) - origin) @ axes)
+    aligned.apply_translation([0.0, -sole_y, 0.0])
+
+    margin = float(np.ptp(aligned.vertices[:, 0])) * below_sole_margin_ratio
+    keep = aligned.vertices[:, 1] >= -margin
+    if not keep.all():
+        n_before = len(aligned.vertices)
+        trimmed, _, _ = keep_largest_component(_remove_vertices(aligned, keep))
+        if len(trimmed.faces) > 0:
+            aligned = trimmed
+            print(f"[align] 발바닥 아래 배경 제거: 정점 {n_before:,} -> {len(aligned.vertices):,}")
+    return aligned
 
 
 def cut_and_finish_mesh(

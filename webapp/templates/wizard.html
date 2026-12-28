@@ -16,7 +16,9 @@
     --accent-dim: #e3ecfd;
     --danger: #dc2626;
     --stage-bg: #e6ebf2;
-    --model-bg: #2b3445; /* 완성 메쉬는 색이 없어 밝은 회백색으로 그려진다 -- 밝은 배경에선 안 보임 */
+    /* 완성 메쉬는 색이 없어 흰색으로 그려진다 -- 배경은 어둡게, 조명은 낮춰야(model-viewer의
+       exposure) 하얗게 날아가지 않고 굴곡이 보인다. */
+    --model-bg: #2b3445;
     --shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 8px 24px rgba(15, 23, 42, .06);
   }
   * { box-sizing: border-box; }
@@ -266,7 +268,7 @@
   <!-- 4단계: 완료 -->
   <section class="panel" id="panel4" hidden>
     <h1>완성됐습니다</h1>
-    <model-viewer id="finalViewer" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
+    <model-viewer id="finalViewer" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" exposure="0.55"></model-viewer>
     <div class="status" id="status4"></div>
     <div class="actions">
       <a class="dl-link" id="dlLink" download>GLB 다운로드</a>
@@ -326,15 +328,15 @@
   <div class="gnn-viewers">
     <div class="gnn-viewer-box" id="gnnBoxOriginal" hidden>
       <h3>원본</h3>
-      <model-viewer id="gnnViewOriginal" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
+      <model-viewer id="gnnViewOriginal" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" exposure="0.55"></model-viewer>
     </div>
     <div class="gnn-viewer-box" id="gnnBoxPredicted" hidden>
       <h3>예측 결과</h3>
-      <model-viewer id="gnnViewPredicted" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
+      <model-viewer id="gnnViewPredicted" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" exposure="0.55"></model-viewer>
     </div>
     <div class="gnn-viewer-box" id="gnnBoxSmoothed" hidden>
       <h3>스무딩 후</h3>
-      <model-viewer id="gnnViewSmoothed" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
+      <model-viewer id="gnnViewSmoothed" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" exposure="0.55"></model-viewer>
     </div>
   </div>
   <div class="actions" id="gnnActions" hidden>

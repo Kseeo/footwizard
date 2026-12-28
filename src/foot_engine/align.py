@@ -145,17 +145,10 @@ def sole_direction_candidates_for_mesh(
     return find_sole_direction_candidates(surface_points - centroid, length_axis, k=k, **kwargs)
 
 
-def align_sole_down(
-    mesh: trimesh.Trimesh,
-    *,
-    down_direction: np.ndarray,
-) -> trimesh.Trimesh:
-    """PCA 주축을 좌표축에 맞추고 발바닥 방향으로 X=길이축, Y=높이축(발바닥 -Y),
-    Z=너비축으로 맞춘다(중심 원점).
+def sole_down_frame(mesh: trimesh.Trimesh, *, down_direction: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """`align_sole_down()`이 쓰는 (원점, 축) -- 정렬 좌표 = (점 - 원점) @ 축.
 
-    down_direction: 발바닥 방향(원본 메쉬 좌표계 기준, 단위벡터가 아니어도 됨,
-    내부에서 정규화). `sole_direction_candidates_for_mesh()`가 준 후보 중
-    사람이 고른 걸 넣는다.
+    메쉬 밖의 점(예: "확실한 발" 점들)을 같은 좌표계로 옮길 때 쓴다.
     """
     centroid = mesh.vertices.mean(axis=0)
     c = mesh.vertices - centroid
@@ -170,12 +163,78 @@ def align_sole_down(
     z_axis = np.cross(x_axis, y_axis)
     z_axis /= np.linalg.norm(z_axis)
     x_axis = np.cross(y_axis, z_axis)  # 순수 회전(det=+1) 보장
+    return centroid, np.stack([x_axis, y_axis, z_axis], axis=1)
 
-    final_axes = np.stack([x_axis, y_axis, z_axis], axis=1)
 
+def align_sole_down(
+    mesh: trimesh.Trimesh,
+    *,
+    down_direction: np.ndarray,
+) -> trimesh.Trimesh:
+    """PCA 주축을 좌표축에 맞추고 발바닥 방향으로 X=길이축, Y=높이축(발바닥 -Y),
+    Z=너비축으로 맞춘다(중심 원점).
+
+    down_direction: 발바닥 방향(원본 메쉬 좌표계 기준, 단위벡터가 아니어도 됨,
+    내부에서 정규화). `sole_direction_candidates_for_mesh()`가 준 후보 중
+    사람이 고른 걸 넣는다.
+    """
+    centroid, final_axes = sole_down_frame(mesh, down_direction=down_direction)
     aligned = mesh.copy()
-    aligned.vertices = c @ final_axes
+    aligned.vertices = (mesh.vertices - centroid) @ final_axes
     return aligned
+
+
+def find_sole_level(
+    mesh: trimesh.Trimesh,
+    *,
+    focus_points: np.ndarray | None = None,
+    focus_radius_ratio: float = 0.3,
+    layer_ratio: float = 0.015,
+    min_layer_density: float = 0.3,
+    n_surface_samples: int = 20_000,
+    rng: np.random.Generator | None = None,
+) -> float:
+    """`align_sole_down()` 이후(Y=높이) 메쉬에서 발바닥 높이(Y)를 찾는다.
+
+    가장 낮은 점을 바닥으로 삼으면 발 아래로 딸려온 배경 조각이 바닥이 된다.
+    대신 "확실한 발" 점들의 아래 끝에서 시작해, 얇은 수평 층 단위로 내려가며
+    표면이 발 몸통만큼 빽빽하게 이어지는 데까지만 발로 본다 -- 발바닥은
+    피부 득표가 없어도 몸통에서 끊김 없이 이어지지만, 아래로 늘어진 배경
+    조각은 층마다 표면이 훨씬 적다.
+
+    Args:
+        focus_points: "확실한 발" 점들(정렬 좌표계). 없으면 메쉬 최저점을 돌려준다.
+        focus_radius_ratio: `focus_points`에서 이 거리(최장축 길이 대비) 안의
+            표면만 본다(`sole_direction_candidates_for_mesh()`와 같은 기준).
+        layer_ratio: 층 두께(발 길이 대비).
+        min_layer_density: 발 몸통 층의 표면 양 대비 이 비율 이상이면 이어진
+            것으로 본다.
+    """
+    if focus_points is None or len(focus_points) < 50:
+        return float(mesh.vertices[:, 1].min())
+    if rng is None:
+        rng = np.random.default_rng(0)
+    samples, _ = trimesh.sample.sample_surface(mesh, n_surface_samples, seed=rng)
+    focus_axis = pca_axes(focus_points)[:, 0]
+    focus_length = float(np.ptp((focus_points - focus_points.mean(axis=0)) @ focus_axis))
+    dist, _ = cKDTree(focus_points).query(samples, k=1)
+    near = dist <= focus_length * focus_radius_ratio
+    if int(near.sum()) < 1_000:
+        return float(mesh.vertices[:, 1].min())
+    ys = np.sort(samples[near, 1])
+    layer = max(float(np.ptp(samples[near, 0])) * layer_ratio, 1e-12)
+
+    start = float(np.percentile(focus_points[:, 1], 1.0))
+
+    def count(lo: float, hi: float) -> int:
+        return int(np.searchsorted(ys, hi) - np.searchsorted(ys, lo))
+
+    body = float(np.median([count(start + i * layer, start + (i + 1) * layer) for i in range(6)]))
+    level = start
+    while level > ys[0] and count(level - layer, level) >= max(body * min_layer_density, 1.0):
+        level -= layer
+    lowest_in_layer = ys[min(np.searchsorted(ys, level), len(ys) - 1)]
+    return float(min(start, lowest_in_layer))
 
 
 def prune_far_fragments(

@@ -20,6 +20,7 @@ if hasattr(sys.stderr, "reconfigure"):
         pass
 sys.stdout = sys.stderr
 
+import numpy as np  # noqa: E402
 import trimesh  # noqa: E402
 
 from foot_engine.align import align_sole_down, sole_direction_candidates_for_mesh  # noqa: E402
@@ -64,6 +65,8 @@ def main() -> int:
     cropped_mesh, _, focus_points = crop_foot_mesh(args.input, return_focus_points=True)
     out_cropped = Path(args.output_cropped)
     cropped_mesh.export(out_cropped)
+    # 3단계(app.py의 align_for_cut)가 발바닥 높이를 잡을 때 다시 쓴다.
+    np.save(job_dir / "1a_focus_points.npy", focus_points)
 
     _write_progress(job_dir, "components", "메쉬 조각을 정리하는 중...")
     # 후보 계산과 같은 전처리(가장 큰 조각만 남기기)를 거쳐야 좌표계가 맞는다.
