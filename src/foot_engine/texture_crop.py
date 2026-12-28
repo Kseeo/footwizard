@@ -65,16 +65,18 @@ def multiview_skin_vote(
     resolution: tuple[int, int] = (640, 480),
     erode: int = 4,
     facing_dot_min: float = 0.05,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int]:
     """가상 카메라 `n_views`곳에서 렌더 -> 피부 분할 -> 정점별 투표를 집계한다.
 
     가시성(occlusion)은 실제 z-buffer 대신 "정점 법선이 카메라를 향하는가"로
     근사한다(비용 절약) -- 자기 가림에 취약하지만 여러 뷰를 합치면 상쇄된다.
 
     Returns:
-        (frac, seen) -- `frac[v]`는 관측된 뷰 중 피부로 판정된 비율(0~1),
-        `seen[v]`는 한 번이라도 관측됐는지. 안 보인 정점의 `frac`은 0(무의미,
-        `seen`으로 걸러 쓸 것).
+        (frac, seen, n_render_failed) -- `frac[v]`는 관측된 뷰 중 피부로 판정된
+        비율(0~1), `seen[v]`는 한 번이라도 관측됐는지. 안 보인 정점의 `frac`은
+        0(무의미, `seen`으로 걸러 쓸 것). `n_render_failed`는 렌더링 자체(디스플레이
+        연결/GL 컨텍스트 등)가 실패해 건너뛴 뷰 수 -- 전부 실패하면 "피부 없음"이
+        아니라 렌더링 문제로 봐야 한다.
     """
     v = mesh.vertices
     n = len(v)
@@ -85,6 +87,7 @@ def multiview_skin_vote(
     segmenter = load_skin_segmenter()
     skin_votes = np.zeros(n)
     seen_counts = np.zeros(n)
+    n_render_failed = 0
 
     for i in range(n_views):
         cam_to_world = _camera_transform_on_sphere(center, radius, i, n_views)
@@ -93,10 +96,13 @@ def multiview_skin_vote(
         scene.camera_transform = cam_to_world
         try:
             png = scene.save_image(resolution=resolution)
-        except Exception:
+        except Exception as exc:
+            n_render_failed += 1
+            print(f"[texture_crop] 뷰 {i}/{n_views} 렌더링 실패, 건너뜀: {exc}")
             continue
         img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
         if img is None:
+            n_render_failed += 1
             continue
         mask = skin_only_mask(segmenter, img, erode=erode)
 
@@ -127,10 +133,13 @@ def multiview_skin_vote(
         skin_votes[idxs] += pixel_skin
         seen_counts[idxs] += 1
 
+    if n_render_failed > 0:
+        print(f"[texture_crop] 렌더링 실패 {n_render_failed}/{n_views}개 뷰 (나머지로 투표 진행)")
+
     seen = seen_counts > 0
     frac = np.zeros(n)
     frac[seen] = skin_votes[seen] / seen_counts[seen]
-    return frac, seen
+    return frac, seen, n_render_failed
 
 
 def _typical_spacing(points: np.ndarray, tree: cKDTree | None = None) -> float:
@@ -236,7 +245,12 @@ def extract_by_skin_vote(
         close_gap_radius_mult: 빈틈 닫힘(`_close_gaps()`) 반경. 0이면 끔.
         spatial_cluster_radius_mult: 공간 클러스터링 반경(전형적 정점 간격의 배수).
     """
-    frac, seen = multiview_skin_vote(mesh, n_views=n_views, resolution=resolution)
+    frac, seen, n_render_failed = multiview_skin_vote(mesh, n_views=n_views, resolution=resolution)
+    if not seen.any():
+        raise RuntimeError(
+            f"렌더링이 전부 실패해 발을 찾을 수 없습니다 ({n_render_failed}/{n_views}개 뷰 실패) -- "
+            "디스플레이/GL 연결 또는 서버 부하 문제일 수 있습니다(피부 인식 문제 아님)."
+        )
     fg = seen & (frac >= vote_threshold)
     n_voted = int(fg.sum())
     if n_voted == 0:

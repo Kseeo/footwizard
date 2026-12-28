@@ -75,18 +75,26 @@ def main() -> int:
     info = {"cropped_file": out_cropped.name, "candidates": []}
     for i, cand in enumerate(candidates):
         _write_progress(
-            job_dir, "rendering", f"미리보기 렌더링 중 ({i + 1}/{len(candidates)})...",
+            job_dir, "rendering", "미리보기 렌더링 중...",
             current=i + 1, total=len(candidates),
         )
-        aligned = align_sole_down(largest, down_direction=cand.direction)
-        thumb_name = f"1a_cand{i}.png"
-        _render_preview(aligned, job_dir / thumb_name)
+        try:
+            aligned = align_sole_down(largest, down_direction=cand.direction)
+            thumb_name = f"1a_cand{i}.png"
+            _render_preview(aligned, job_dir / thumb_name)
+        except Exception as exc:
+            print(f"candidate {i} render failed, skipping: {exc}", file=sys.stderr)
+            continue
         info["candidates"].append({
             "index": i,
             "score": cand.score,
             "direction": cand.direction.tolist(),
             "thumbnail": thumb_name,
         })
+
+    if not info["candidates"]:
+        print("all candidate renders failed", file=sys.stderr)
+        return 1
 
     Path(args.result_json).write_text(json.dumps(info), encoding="utf-8")
     _write_progress(job_dir, "done", "완료")

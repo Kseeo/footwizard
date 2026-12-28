@@ -53,7 +53,7 @@ def crop_foot_mesh(
     *,
     n_views: int = 16,
     resolution: int = 640,
-    vote_threshold: float = 0.5,
+    vote_threshold: float = 0.35,
     close_gap_radius_mult: float = 25.0,
 ) -> tuple[trimesh.Trimesh, int]:
     """색/텍스처가 있는 메쉬 파일에서 발 부위만 찾아 잘라낸다.

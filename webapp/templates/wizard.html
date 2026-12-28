@@ -265,7 +265,7 @@
   <!-- 4단계: 완료 -->
   <section class="panel" id="panel4" hidden>
     <h1>완성됐습니다</h1>
-    <model-viewer id="finalViewer" camera-controls auto-rotate></model-viewer>
+    <model-viewer id="finalViewer" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
     <div class="status" id="status4"></div>
     <div class="actions">
       <a class="dl-link" id="dlLink" download>GLB 다운로드</a>
@@ -325,15 +325,15 @@
   <div class="gnn-viewers">
     <div class="gnn-viewer-box" id="gnnBoxOriginal" hidden>
       <h3>원본</h3>
-      <model-viewer id="gnnViewOriginal" camera-controls auto-rotate></model-viewer>
+      <model-viewer id="gnnViewOriginal" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
     </div>
     <div class="gnn-viewer-box" id="gnnBoxPredicted" hidden>
       <h3>예측 결과</h3>
-      <model-viewer id="gnnViewPredicted" camera-controls auto-rotate></model-viewer>
+      <model-viewer id="gnnViewPredicted" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
     </div>
     <div class="gnn-viewer-box" id="gnnBoxSmoothed" hidden>
       <h3>스무딩 후</h3>
-      <model-viewer id="gnnViewSmoothed" camera-controls auto-rotate></model-viewer>
+      <model-viewer id="gnnViewSmoothed" camera-controls auto-rotate shadow-intensity="1" shadow-softness="1" environment-image="neutral"></model-viewer>
     </div>
   </div>
   <div class="actions" id="gnnActions" hidden>
@@ -611,11 +611,14 @@ function initCutViewer() {
   el.innerHTML = "";
   el.appendChild(renderer.domElement);
 
-  scene.add(new THREE.AmbientLight(0xffffff, 0.9));
-  const dl = new THREE.DirectionalLight(0xffffff, 0.9);
+  // 앰비언트가 방향광만큼 세면(둘 다 0.9) 음영 대비가 거의 안 생겨서
+  // 입체인 발도 눌린 실루엣처럼 보인다 -- 앰비언트를 낮추고 주광을 키워
+  // 굴곡이 그림자로 드러나게 한다.
+  scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+  const dl = new THREE.DirectionalLight(0xffffff, 1.2);
   dl.position.set(1, 2, 1);
   scene.add(dl);
-  const dl2 = new THREE.DirectionalLight(0x6699ff, 0.3);
+  const dl2 = new THREE.DirectionalLight(0x6699ff, 0.25);
   dl2.position.set(-1, -1, -1);
   scene.add(dl2);
 
@@ -688,6 +691,15 @@ function applyTilt() {
   if (loadedMesh) {
     loadedMesh.rotation.x = THREE.MathUtils.degToRad(pitch);
     loadedMesh.rotation.z = THREE.MathUtils.degToRad(roll);
+    // 기울이면 메쉬가 원점(로컬 (0,0,0)) 기준으로 회전해 발바닥 높이가
+    // 틀어진다. yMin/yMax를 기울인 뒤 기준으로 다시 재서 cutSlider가
+    // 가리키는 "발바닥에서 위로 N%"가 계속 같은 의미를 갖게 만든다 --
+    // 안 그러면 절단 높이가 틀어진 메쉬와 안 맞아 저장 시 거의 다 잘려
+    // 나가고 납작한 조각만 남는다.
+    const box = new THREE.Box3().setFromObject(loadedMesh);
+    yMin = box.min.y; yMax = box.max.y;
+    floorGrid.position.y = yMin;
+    updateSliderPosition();
   }
 }
 

@@ -60,6 +60,9 @@ def _stage1_orientation_worker_cmd() -> list[str]:
 # exe에서는 Flask의 기본 template_folder 추정이 안 맞아 명시적으로 지정.
 app = Flask(__name__, template_folder=str(_BUNDLE_DIR / "templates")) if FROZEN else Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 512 * 1024 * 1024  # 512MB
+# 기본값(False)이면 wizard.html을 고쳐도 서비스 재시작 전까지 캐시된 옛 버전이
+# 계속 나간다 -- 내부용 도구라 재컴파일 비용보다 혼선 방지가 더 중요.
+app.config["TEMPLATES_AUTO_RELOAD"] = True
 
 
 def job_dir(job_id: str) -> Path:
