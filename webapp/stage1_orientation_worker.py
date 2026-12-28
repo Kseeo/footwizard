@@ -61,7 +61,7 @@ def main() -> int:
     job_dir = Path(args.job_dir)
 
     _write_progress(job_dir, "crop", "발 영역을 추출하는 중...")
-    cropped_mesh, _ = crop_foot_mesh(args.input)
+    cropped_mesh, _, focus_points = crop_foot_mesh(args.input, return_focus_points=True)
     out_cropped = Path(args.output_cropped)
     cropped_mesh.export(out_cropped)
 
@@ -70,7 +70,8 @@ def main() -> int:
     largest, _, _ = keep_largest_component(cropped_mesh)
 
     _write_progress(job_dir, "candidates", "발바닥 방향 후보를 계산하는 중...")
-    candidates = sole_direction_candidates_for_mesh(cropped_mesh, k=args.k)
+    # 크롭에는 발 옆 배경이 딸려올 수 있어, 접점 수는 "확실한 발" 근처 표면으로만 센다.
+    candidates = sole_direction_candidates_for_mesh(cropped_mesh, k=args.k, focus_points=focus_points)
 
     info = {"cropped_file": out_cropped.name, "candidates": []}
     for i, cand in enumerate(candidates):

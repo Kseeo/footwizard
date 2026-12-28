@@ -253,9 +253,21 @@ def multiview_skin_vote(
 
 
 def _typical_spacing(points: np.ndarray, tree: cKDTree | None = None) -> float:
+    """전형적 정점 간격(가까운 이웃 5개까지 거리의 중앙값).
+
+    UV 이음매로 복제된 정점(거리 0)이 절반을 넘으면 중앙값이 0이 돼, 이걸
+    반경으로 쓰는 클러스터링이 전부 흩어진다(크롭 결과가 빈 메쉬) -- 그때는
+    0이 아닌 거리만으로 다시 잰다.
+    """
+    if len(points) <= 1:
+        return 1.0
     tree = tree or cKDTree(points)
     nn_dist, _ = tree.query(points, k=min(6, len(points)))
-    return float(np.median(nn_dist[:, 1:])) if len(points) > 1 else 1.0
+    nn_dist = nn_dist[:, 1:]
+    spacing = float(np.median(nn_dist))
+    if spacing <= 0 and (nn_dist > 0).any():
+        spacing = float(np.median(nn_dist[nn_dist > 0]))
+    return spacing
 
 
 def _close_gaps(points: np.ndarray, mask: np.ndarray, *, radius_mult: float = 15.0) -> np.ndarray:
@@ -303,9 +315,7 @@ def _largest_spatial_cluster(points: np.ndarray, *, radius_mult: float = 10.0) -
     맞는 결과가 나온다.
     """
     tree = cKDTree(points)
-    nn_dist, _ = tree.query(points, k=min(6, len(points)))
-    typical_spacing = float(np.median(nn_dist[:, 1:])) if len(points) > 1 else 1.0
-    radius = max(typical_spacing * radius_mult, 1e-9)
+    radius = max(_typical_spacing(points, tree) * radius_mult, 1e-9)
 
     pairs = tree.query_pairs(radius, output_type="ndarray")
     n = len(points)
@@ -337,6 +347,10 @@ class TextureCropResult:
     n_input_vertices: int
     n_voted_skin: int
     n_final_vertices: int
+    #: `mesh.vertices`와 1:1 대응하는 피부 득표율(0~1). 빈틈 메움으로 딸려온
+    #: 정점(득표 없음)은 0 -- 크롭에는 남기되 "확실한 발"과 구분하는 용도
+    #: (`confident_skin_points()`).
+    skin_confidence: np.ndarray
 
 
 def _focus_region(points: np.ndarray, *, spatial_cluster_radius_mult: float) -> tuple[np.ndarray, float]:
@@ -389,6 +403,7 @@ def extract_by_skin_vote(
         )
     fg = seen & (frac >= vote_threshold)
     n_coarse = int(fg.sum())
+    confidence = np.where(seen, frac, 0.0)
     if n_coarse == 0:
         raise RuntimeError("피부로 판정된 정점이 하나도 없습니다 -- vote_threshold를 낮추거나 n_views를 늘려보세요.")
 
@@ -408,14 +423,18 @@ def extract_by_skin_vote(
             center=focus_center, radius=cam_distance,
         )
         fine_fg = fine_seen & (fine_frac >= vote_threshold)
+        fine_confidence = np.where(fine_seen, fine_frac, 0.0)
         if len(focus_mesh.vertices) != len(near_idx):
             # 면에 하나도 안 걸린 정점이 빠져 인덱스가 밀린 경우 -- 좌표로 다시 맞춘다.
             _, nearest = cKDTree(focus_mesh.vertices).query(mesh.vertices[near_idx], k=1)
             fine_fg = fine_fg[nearest]
+            fine_confidence = fine_confidence[nearest]
         if fine_fg.any():
             fg = np.zeros(len(mesh.vertices), dtype=bool)
             fg[near_idx] = fine_fg
             n_voted = int(fg.sum())
+            confidence = np.zeros(len(mesh.vertices))
+            confidence[near_idx] = fine_confidence
         else:
             print(f"[texture_crop] 2차(확대) 투표 결과가 비어 1차 결과를 씁니다(렌더 실패 {fine_failed}/{n_views})")
 
@@ -432,6 +451,9 @@ def extract_by_skin_vote(
     final_mask[keep_idx] = True
     cropped = _remove_vertices(mesh, final_mask)
     welded = _weld_uv_seams(cropped)
+    # 용접으로 정점 순서/개수가 바뀌므로 득표율은 좌표로 다시 맞춘다.
+    _, source = cKDTree(mesh.vertices[keep_idx]).query(welded.vertices, k=1)
+    skin_confidence = confidence[keep_idx][source]
 
     print(
         f"[texture_crop] 다중뷰 피부투표: 정점 {len(mesh.vertices):,} -> "
@@ -441,4 +463,40 @@ def extract_by_skin_vote(
     return TextureCropResult(
         mesh=welded, n_input_vertices=len(mesh.vertices),
         n_voted_skin=n_voted, n_final_vertices=len(welded.vertices),
+        skin_confidence=skin_confidence,
     )
+
+
+def confident_skin_points(
+    points: np.ndarray,
+    skin_confidence: np.ndarray,
+    *,
+    min_confidence: float = 0.5,
+    erode_radius_mult: float = 3.0,
+    cluster_radius_mult: float = 3.0,
+) -> np.ndarray:
+    """득표율이 높은 정점 중 한 덩어리로 뭉친 "확실한 발" 점들의 좌표를 반환한다.
+
+    크롭 결과에는 빈틈 메움 때문에 발 옆 배경(바닥, 의자, 옷)이 딸려온다 --
+    발 자체도 득표가 0인 부위가 있어 크롭 단계에서는 둘을 가를 수 없다. 대신
+    방향 탐지처럼 배경에 민감한 계산이 "발이 어디인가"를 따로 알 수 있게 한다.
+
+    득표율이 낮은 정점에 가까운 테두리를 깎은 뒤(가는 띠로 이어진 오검출
+    조각이 떨어짐) 가장 큰 덩어리만 남긴다. 조건을 만족하는 점이 없으면 빈 배열.
+    """
+    strong = skin_confidence >= min_confidence
+    if not strong.any():
+        return np.empty((0, 3))
+    spacing = _typical_spacing(points)
+    core = points[strong]
+    if (~strong).any():
+        dist_to_weak, _ = cKDTree(points[~strong]).query(core, k=1)
+        eroded = core[dist_to_weak > spacing * erode_radius_mult]
+        if len(eroded) > 0:
+            core = eroded
+    pairs = cKDTree(core).query_pairs(spacing * cluster_radius_mult, output_type="ndarray")
+    if len(pairs) == 0:
+        return core
+    graph = sp.coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(core), len(core)))
+    _, labels = csg.connected_components(graph, directed=False)
+    return core[labels == np.bincount(labels).argmax()]

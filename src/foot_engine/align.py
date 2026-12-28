@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import trimesh
+from scipy.spatial import cKDTree
 
 from .finishing import finish_smooth_mesh, keep_largest_component
 from .geometry import pca_axes
@@ -107,6 +108,9 @@ def sole_direction_candidates_for_mesh(
     k: int = 5,
     n_surface_samples: int = 20_000,
     rng: np.random.Generator | None = None,
+    focus_points: np.ndarray | None = None,
+    focus_radius_ratio: float = 0.3,
+    min_focus_samples: int = 1_000,
     **kwargs,
 ) -> list[SoleDirectionCandidate]:
     """`align_sole_down()`이 직접 보는 것과 같은 전처리(`keep_largest_component`)를
@@ -114,6 +118,15 @@ def sole_direction_candidates_for_mesh(
     `align_sole_down(down_direction=...)`에 넣어도 좌표계(중심점/길이축)가
     어긋나지 않도록 보장하는 용도.
     `kwargs`는 `find_sole_direction_candidates()`로 전달.
+
+    Args:
+        focus_points: "확실한 발" 점들(`texture_crop.confident_skin_points()`).
+            주면 그 근처 표면만 접점 수 계산에 쓴다 -- 크롭에 딸려온 평평한
+            배경 조각이 발바닥 대신 "바닥"으로 뽑히는 걸 막는다. 발바닥
+            자체는 피부 득표가 없는 경우가 많아, 이 점들만으로 세지 않고
+            "이 점들에서 가까운 표면"으로 넓혀 쓴다.
+        focus_radius_ratio: 가깝다고 볼 거리(`focus_points`의 최장축 길이 대비).
+        min_focus_samples: 걸러낸 표면 샘플이 이보다 적으면 거르지 않는다.
     """
     mesh, _, _ = keep_largest_component(mesh)
     centroid = mesh.vertices.mean(axis=0)
@@ -122,6 +135,13 @@ def sole_direction_candidates_for_mesh(
     if rng is None:
         rng = np.random.default_rng(0)
     surface_points, _ = trimesh.sample.sample_surface(mesh, n_surface_samples, seed=rng)
+    if focus_points is not None and len(focus_points) >= 50:
+        focus_axis = pca_axes(focus_points)[:, 0]
+        focus_length = float(np.ptp((focus_points - focus_points.mean(axis=0)) @ focus_axis))
+        dist, _ = cKDTree(focus_points).query(surface_points, k=1)
+        near = dist <= focus_length * focus_radius_ratio
+        if int(near.sum()) >= min_focus_samples:
+            surface_points = surface_points[near]
     return find_sole_direction_candidates(surface_points - centroid, length_axis, k=k, **kwargs)
 
 

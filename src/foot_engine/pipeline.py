@@ -34,7 +34,7 @@ from .align import (
 from .branch_cut import pick_most_foot_like, suggest_neck_components
 from .finishing import keep_largest_component, postprocess_mesh
 from .geometry import measured_length
-from .texture_crop import extract_by_skin_vote, load_textured_mesh
+from .texture_crop import confident_skin_points, extract_by_skin_vote, load_textured_mesh
 
 
 @dataclass(slots=True)
@@ -55,7 +55,8 @@ def crop_foot_mesh(
     resolution: int = 640,
     vote_threshold: float = 0.35,
     close_gap_radius_mult: float = 25.0,
-) -> tuple[trimesh.Trimesh, int]:
+    return_focus_points: bool = False,
+) -> tuple[trimesh.Trimesh, int] | tuple[trimesh.Trimesh, int, np.ndarray]:
     """색/텍스처가 있는 메쉬 파일에서 발 부위만 찾아 잘라낸다.
 
     `texture_crop.extract_by_skin_vote()`를 감싼 것 -- 인자 설명은 그쪽
@@ -68,9 +69,13 @@ def crop_foot_mesh(
         resolution: 렌더 해상도(가로 픽셀, 세로는 자동으로 0.75배).
         vote_threshold: 관측된 뷰 중 이 비율 이상 피부로 보인 정점만 채택.
         close_gap_radius_mult: 작은 빈틈을 메우는 반경(전형적 정점 간격의 배수).
+        return_focus_points: True면 "확실한 발" 점들도 함께 돌려준다 --
+            `sole_direction_candidates_for_mesh(focus_points=...)`에 넘겨,
+            크롭에 딸려온 배경이 발바닥 방향 후보를 흐리지 않게 한다.
 
     Returns:
-        (크롭된 메쉬, 입력 메쉬 정점 수)
+        (크롭된 메쉬, 입력 메쉬 정점 수) 또는 `return_focus_points`면
+        (크롭된 메쉬, 입력 메쉬 정점 수, "확실한 발" 점 좌표 (n, 3)).
     """
     mesh_path = Path(mesh_path)
     mesh = load_textured_mesh(mesh_path)
@@ -83,6 +88,8 @@ def crop_foot_mesh(
     )
     out_mesh = result.mesh
 
+    if return_focus_points:
+        return out_mesh, n_input, confident_skin_points(out_mesh.vertices, result.skin_confidence)
     return out_mesh, n_input
 
 
