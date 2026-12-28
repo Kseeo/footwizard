@@ -5,6 +5,11 @@
   (skin_mask.py의 MediaPipe 피부 분할은 색 의존). 텍스처 입력에서는 그
   모델을 재사용 -- 가상 카메라 여러 곳에서 렌더 후 정점별 "피부로 보인
   횟수"를 투표(multi-view semantic fusion), 사진/카메라 포즈 불필요.
+- 투표는 2단계(coarse-to-fine)다: 스캔 전체를 도는 1차 투표는 발 위치만
+  찾고, 그 주변만 잘라 화면에 꽉 차게 다시 찍은 2차 투표로 최종 판정한다.
+  분할 모델 입력이 256x256이라, 방 전체가 찍힌 스캔에서는 1차 화면의 발이
+  십수 픽셀 폭밖에 안 돼 그림자진 발목/뒷꿈치가 통째로 빠지기 때문
+  (`extract_by_skin_vote()` 참고).
 - 한계: glTF/GLB는 UV 이음매에서 정점이 복제돼(같은 3D 위치, 다른 UV) 위상
   인접이 끊김 -- merge_vertices(merge_tex=True)로 합쳐야 위상 기반 후처리
   (keep_largest_component 등)가 정상 동작(_weld_uv_seams() 참고).
@@ -58,6 +63,111 @@ def _camera_transform_on_sphere(center: np.ndarray, radius: float, index: int, n
     return transform
 
 
+def _draw_once(window) -> None:
+    import pyglet
+
+    pyglet.clock.tick()
+    window.switch_to()
+    window.dispatch_events()
+    window.dispatch_event("on_draw")
+    window.flip()
+
+
+def _decode_png(png: bytes) -> np.ndarray | None:
+    return cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+
+
+def _render_views(
+    mesh: trimesh.Trimesh,
+    cam_transforms: list[np.ndarray],
+    resolution: tuple[int, int],
+) -> tuple[list[np.ndarray | None], np.ndarray]:
+    """카메라 변환마다 한 장씩 렌더한다. Returns: (BGR 이미지 목록, 카메라 K).
+
+    렌더에 실패한 뷰는 None. 창 하나를 띄워 카메라만 옮겨가며 찍는다 --
+    `scene.save_image()`는 부를 때마다 창을 새로 만들고 텍스처를 다시 올려서
+    뷰당 1초 넘게 걸리는데, 재사용하면 그 비용을 한 번만 낸다. 재사용 경로가
+    실패하면(드라이버/플랫폼 차이) 남은 뷰는 예전처럼 뷰마다 새 창으로 찍는다.
+    """
+    images: list[np.ndarray | None] = [None] * len(cam_transforms)
+    scene = mesh.scene()
+    scene.camera.resolution = resolution
+    K = np.array(scene.camera.K)
+
+    try:
+        from trimesh.util import BytesIO
+        from trimesh.viewer.windowed import SceneViewer
+
+        scene.camera_transform = cam_transforms[0]
+        window = SceneViewer(
+            scene, start_loop=False, visible=True, resolution=resolution,
+            fullscreen=False, resizable=False,
+        )
+        try:
+            _draw_once(window)  # 새 창의 첫 프레임은 빈 화면으로 나온다
+            for i, cam_to_world in enumerate(cam_transforms):
+                scene.camera_transform = cam_to_world
+                try:
+                    _draw_once(window)
+                    _draw_once(window)
+                    file_obj = BytesIO()
+                    window.save_image(file_obj)
+                    images[i] = _decode_png(file_obj.getvalue())
+                except Exception as exc:
+                    # 예: 창이 잠깐 최소화되면 크기 0으로 on_resize가 터진다 -- 이 뷰만
+                    # 아래 뷰별 렌더로 넘기고 같은 창으로 계속 간다.
+                    print(f"[texture_crop] 뷰 {i} 재사용 렌더 실패, 이 뷰만 따로 렌더: {exc}")
+        finally:
+            window.close()
+    except Exception as exc:
+        print(f"[texture_crop] 창 재사용 렌더 실패, 뷰별 렌더로 전환: {exc}")
+
+    for i, cam_to_world in enumerate(cam_transforms):
+        if images[i] is not None:
+            continue
+        view_scene = mesh.scene()
+        view_scene.camera.resolution = resolution
+        view_scene.camera_transform = cam_to_world
+        try:
+            images[i] = _decode_png(view_scene.save_image(resolution=resolution))
+        except Exception as exc:
+            print(f"[texture_crop] 뷰 {i}/{len(cam_transforms)} 렌더링 실패, 건너뜀: {exc}")
+    return images, K
+
+
+def _project(points: np.ndarray, cam_to_world: np.ndarray, K: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """world 좌표 점들을 픽셀 좌표 (u, v)와 카메라 앞쪽 깊이 z로 투영한다."""
+    world_to_cam = np.linalg.inv(cam_to_world)
+    p_cam = points @ world_to_cam[:3, :3].T + world_to_cam[:3, 3]
+    z = -p_cam[:, 2]  # trimesh 카메라 규약: -Z를 바라봄
+    z_safe = np.maximum(z, 1e-6)
+    u = K[0, 0] * p_cam[:, 0] / z_safe + K[0, 2]
+    v = K[1, 2] - K[1, 1] * p_cam[:, 1] / z_safe
+    return u, v, z
+
+
+def _splat_depth(
+    projections: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    resolution: tuple[int, int],
+    *,
+    downscale: int = 2,
+) -> np.ndarray:
+    """점들을 찍어 만든 근사 z-buffer(픽셀별 가장 가까운 깊이, 빈 곳은 매우 큰 값).
+
+    삼각형을 래스터화하지 않고 정점+면 중심만 찍는다(numpy만으로 충분히 빠름).
+    점 사이 빈틈은 해상도를 `downscale`배 낮추고 3x3 최솟값 필터로 메운다.
+    """
+    w, h = resolution[0] // downscale, resolution[1] // downscale
+    depth = np.full((h, w), np.inf)
+    for u, v, z in projections:
+        ui = np.floor(u / downscale).astype(np.int64)
+        vi = np.floor(v / downscale).astype(np.int64)
+        ok = (ui >= 0) & (ui < w) & (vi >= 0) & (vi < h) & (z > 1e-6)
+        np.minimum.at(depth, (vi[ok], ui[ok]), z[ok])
+    depth = np.where(np.isfinite(depth), depth, 1e30).astype(np.float32)
+    return cv2.erode(depth, np.ones((3, 3), np.uint8))
+
+
 def multiview_skin_vote(
     mesh: trimesh.Trimesh,
     *,
@@ -65,11 +175,24 @@ def multiview_skin_vote(
     resolution: tuple[int, int] = (640, 480),
     erode: int = 4,
     facing_dot_min: float = 0.05,
+    center: np.ndarray | None = None,
+    radius: float | None = None,
+    occlusion_tolerance: float = 0.02,
+    segmenter=None,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """가상 카메라 `n_views`곳에서 렌더 -> 피부 분할 -> 정점별 투표를 집계한다.
 
-    가시성(occlusion)은 실제 z-buffer 대신 "정점 법선이 카메라를 향하는가"로
-    근사한다(비용 절약) -- 자기 가림에 취약하지만 여러 뷰를 합치면 상쇄된다.
+    가시성은 "정점 법선이 카메라를 향하는가" + 점 스플랫 z-buffer
+    (`_splat_depth()`)로 판정한다. 법선만 보면 다른 물체(바닥, 의자, 벽) 뒤에
+    가려진 정점이 그 가린 물체의 픽셀로 "피부 아님" 표를 받아, 바닥에 닿은
+    뒷꿈치/발바닥처럼 가려지는 뷰가 많은 부위의 득표율이 깎인다.
+
+    Args:
+        center, radius: 카메라가 도는 구의 중심/반지름. 생략하면 메쉬 전체를
+            담는 구(경계상자 중심, 대각선의 0.9배).
+        occlusion_tolerance: z-buffer보다 이만큼(카메라 거리 `radius` 대비
+            비율) 뒤에 있는 정점까지는 보이는 것으로 친다.
+        segmenter: 이미 로드한 세그멘터(없으면 새로 로드).
 
     Returns:
         (frac, seen, n_render_failed) -- `frac[v]`는 관측된 뷰 중 피부로 판정된
@@ -81,55 +204,42 @@ def multiview_skin_vote(
     v = mesh.vertices
     n = len(v)
     normals = mesh.vertex_normals
-    center = mesh.bounds.mean(axis=0)
-    radius = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) * 0.9
+    face_centers = mesh.triangles_center
+    if center is None:
+        center = mesh.bounds.mean(axis=0)
+    if radius is None:
+        radius = float(np.linalg.norm(mesh.bounds[1] - mesh.bounds[0])) * 0.9
 
-    segmenter = load_skin_segmenter()
+    if segmenter is None:
+        segmenter = load_skin_segmenter()
     skin_votes = np.zeros(n)
     seen_counts = np.zeros(n)
-    n_render_failed = 0
 
-    for i in range(n_views):
-        cam_to_world = _camera_transform_on_sphere(center, radius, i, n_views)
-        scene = mesh.scene()
-        scene.camera.resolution = resolution
-        scene.camera_transform = cam_to_world
-        try:
-            png = scene.save_image(resolution=resolution)
-        except Exception as exc:
-            n_render_failed += 1
-            print(f"[texture_crop] 뷰 {i}/{n_views} 렌더링 실패, 건너뜀: {exc}")
-            continue
-        img = cv2.imdecode(np.frombuffer(png, np.uint8), cv2.IMREAD_COLOR)
+    cam_transforms = [_camera_transform_on_sphere(center, radius, i, n_views) for i in range(n_views)]
+    images, K = _render_views(mesh, cam_transforms, resolution)
+    n_render_failed = sum(img is None for img in images)
+    w, h = resolution
+
+    for cam_to_world, img in zip(cam_transforms, images):
         if img is None:
-            n_render_failed += 1
             continue
         mask = skin_only_mask(segmenter, img, erode=erode)
 
-        K = scene.camera.K
-        world_to_cam = np.linalg.inv(cam_to_world)
-        v_h = np.hstack([v, np.ones((n, 1))])
-        v_cam = (world_to_cam @ v_h.T).T[:, :3]
-
-        cam_pos = cam_to_world[:3, 3]
-        view_dir = cam_pos - v
+        u, px_v, z_cam = _project(v, cam_to_world, K)
+        view_dir = cam_to_world[:3, 3] - v
         view_dir /= np.linalg.norm(view_dir, axis=1, keepdims=True) + 1e-12
         facing = np.einsum("ij,ij->i", normals, view_dir) > facing_dot_min
+        in_frame = (z_cam > 1e-6) & (u >= 0) & (u < w) & (px_v >= 0) & (px_v < h)
 
-        z_cam = -v_cam[:, 2]
-        in_front = z_cam > 1e-6
-        x_ndc = v_cam[:, 0] / np.maximum(z_cam, 1e-6)
-        y_ndc = v_cam[:, 1] / np.maximum(z_cam, 1e-6)
-        u = K[0, 0] * x_ndc + K[0, 2]
-        px_v = K[1, 2] - K[1, 1] * y_ndc
-        w, h = resolution
-        in_frame = (u >= 0) & (u < w) & (px_v >= 0) & (px_v < h)
+        idxs = np.where(facing & in_frame)[0]
+        downscale = 2
+        depth = _splat_depth(
+            [(u, px_v, z_cam), _project(face_centers, cam_to_world, K)], resolution, downscale=downscale,
+        )
+        nearest = depth[(px_v[idxs] / downscale).astype(np.int64), (u[idxs] / downscale).astype(np.int64)]
+        idxs = idxs[z_cam[idxs] <= nearest + occlusion_tolerance * radius]
 
-        valid = facing & in_front & in_frame
-        idxs = np.where(valid)[0]
-        ui = u[idxs].astype(np.int32)
-        vi = px_v[idxs].astype(np.int32)
-        pixel_skin = mask[vi, ui] > 0
+        pixel_skin = mask[px_v[idxs].astype(np.int64), u[idxs].astype(np.int64)] > 0
         skin_votes[idxs] += pixel_skin
         seen_counts[idxs] += 1
 
@@ -229,6 +339,18 @@ class TextureCropResult:
     n_final_vertices: int
 
 
+def _focus_region(points: np.ndarray, *, spatial_cluster_radius_mult: float) -> tuple[np.ndarray, float]:
+    """1차 투표를 통과한 점들 중 가장 큰 덩어리의 (중심, 반지름)을 구한다.
+
+    반지름은 중심에서 95백분위 거리 -- 덩어리 끝에 붙은 오검출 몇 점 때문에
+    2차 화면이 쓸데없이 넓어지지 않게 한다.
+    """
+    cluster = points[_largest_spatial_cluster(points, radius_mult=spatial_cluster_radius_mult)]
+    center = np.median(cluster, axis=0)
+    radius = float(np.percentile(np.linalg.norm(cluster - center, axis=1), 95))
+    return center, radius
+
+
 def extract_by_skin_vote(
     mesh: trimesh.Trimesh,
     *,
@@ -237,24 +359,65 @@ def extract_by_skin_vote(
     vote_threshold: float = 0.5,
     close_gap_radius_mult: float = 25.0,
     spatial_cluster_radius_mult: float = 10.0,
+    refine: bool = True,
+    refine_frame_margin: float = 1.5,
+    refine_crop_margin: float = 2.0,
 ) -> TextureCropResult:
-    """`multiview_skin_vote()` + 빈틈 닫힘 + 공간 클러스터링 + UV 이음매 용접까지 엮은 진입점.
+    """2단계 `multiview_skin_vote()` + 빈틈 닫힘 + 공간 클러스터링 + UV 이음매 용접까지 엮은 진입점.
+
+    1차(스캔 전체)는 발이 어디 있는지만 찾고, 2차(발 주변만 잘라 화면에 꽉
+    차게)의 득표율로 최종 판정한다 -- 이유는 모듈 docstring 참고.
 
     Args:
         vote_threshold: 관측된 뷰 중 이 비율 이상 피부로 보인 정점만 채택.
         close_gap_radius_mult: 빈틈 닫힘(`_close_gaps()`) 반경. 0이면 끔.
         spatial_cluster_radius_mult: 공간 클러스터링 반경(전형적 정점 간격의 배수).
+        refine: 2차(확대) 투표를 할지. 끄면 1차 결과만으로 판정한다.
+        refine_frame_margin: 2차 화면에 담을 범위(1차로 찾은 덩어리 반지름의
+            배수). 1차가 놓친 발목/뒷꿈치까지 화면에 들어오게 여유를 둔다.
+        refine_crop_margin: 2차에서 렌더/투표할 범위(같은 배수). 이 밖의
+            정점은 발 후보에서 빠진다.
     """
-    frac, seen, n_render_failed = multiview_skin_vote(mesh, n_views=n_views, resolution=resolution)
+    segmenter = load_skin_segmenter()
+    frac, seen, n_render_failed = multiview_skin_vote(
+        mesh, n_views=n_views, resolution=resolution, segmenter=segmenter,
+    )
     if not seen.any():
         raise RuntimeError(
             f"렌더링이 전부 실패해 발을 찾을 수 없습니다 ({n_render_failed}/{n_views}개 뷰 실패) -- "
             "디스플레이/GL 연결 또는 서버 부하 문제일 수 있습니다(피부 인식 문제 아님)."
         )
     fg = seen & (frac >= vote_threshold)
-    n_voted = int(fg.sum())
-    if n_voted == 0:
+    n_coarse = int(fg.sum())
+    if n_coarse == 0:
         raise RuntimeError("피부로 판정된 정점이 하나도 없습니다 -- vote_threshold를 낮추거나 n_views를 늘려보세요.")
+
+    n_voted = n_coarse
+    if refine:
+        focus_center, focus_radius = _focus_region(
+            mesh.vertices[fg], spatial_cluster_radius_mult=spatial_cluster_radius_mult,
+        )
+        near = np.linalg.norm(mesh.vertices - focus_center, axis=1) <= focus_radius * refine_crop_margin
+        near_idx = np.where(near)[0]
+        focus_mesh = _remove_vertices(mesh, near)
+        # 구(반지름 focus_radius * margin)가 화면의 좁은 쪽 시야각에 딱 들어오는 거리.
+        half_fov = np.radians(float(np.min(focus_mesh.scene().camera.fov))) / 2
+        cam_distance = focus_radius * refine_frame_margin / np.sin(half_fov)
+        fine_frac, fine_seen, fine_failed = multiview_skin_vote(
+            focus_mesh, n_views=n_views, resolution=resolution, segmenter=segmenter,
+            center=focus_center, radius=cam_distance,
+        )
+        fine_fg = fine_seen & (fine_frac >= vote_threshold)
+        if len(focus_mesh.vertices) != len(near_idx):
+            # 면에 하나도 안 걸린 정점이 빠져 인덱스가 밀린 경우 -- 좌표로 다시 맞춘다.
+            _, nearest = cKDTree(focus_mesh.vertices).query(mesh.vertices[near_idx], k=1)
+            fine_fg = fine_fg[nearest]
+        if fine_fg.any():
+            fg = np.zeros(len(mesh.vertices), dtype=bool)
+            fg[near_idx] = fine_fg
+            n_voted = int(fg.sum())
+        else:
+            print(f"[texture_crop] 2차(확대) 투표 결과가 비어 1차 결과를 씁니다(렌더 실패 {fine_failed}/{n_views})")
 
     n_closed = n_voted
     if close_gap_radius_mult > 0:
@@ -272,7 +435,8 @@ def extract_by_skin_vote(
 
     print(
         f"[texture_crop] 다중뷰 피부투표: 정점 {len(mesh.vertices):,} -> "
-        f"투표통과 {n_voted:,} -> 빈틈닫힘 {n_closed:,} -> 최대덩어리+용접 {len(welded.vertices):,}"
+        f"1차 통과 {n_coarse:,} -> 2차 통과 {n_voted:,} -> 빈틈닫힘 {n_closed:,} -> "
+        f"최대덩어리+용접 {len(welded.vertices):,}"
     )
     return TextureCropResult(
         mesh=welded, n_input_vertices=len(mesh.vertices),

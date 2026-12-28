@@ -64,7 +64,7 @@ def crop_foot_mesh(
 
     Args:
         mesh_path: 입력 메쉬 파일 경로(GLB 등).
-        n_views: 가상 카메라로 렌더할 시점 개수.
+        n_views: 가상 카메라로 렌더할 시점 개수(1차/2차 투표 각각).
         resolution: 렌더 해상도(가로 픽셀, 세로는 자동으로 0.75배).
         vote_threshold: 관측된 뷰 중 이 비율 이상 피부로 보인 정점만 채택.
         close_gap_radius_mult: 작은 빈틈을 메우는 반경(전형적 정점 간격의 배수).
