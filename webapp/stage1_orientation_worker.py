@@ -24,7 +24,7 @@ import numpy as np  # noqa: E402
 import trimesh  # noqa: E402
 
 from foot_engine.align import align_sole_down, sole_direction_candidates_for_mesh  # noqa: E402
-from foot_engine.finishing import keep_largest_component  # noqa: E402
+from foot_engine.finishing import keep_foot_component  # noqa: E402
 from foot_engine.pipeline import crop_foot_mesh  # noqa: E402
 
 
@@ -69,8 +69,8 @@ def main() -> int:
     np.save(job_dir / "1a_focus_points.npy", focus_points)
 
     _write_progress(job_dir, "components", "메쉬 조각을 정리하는 중...")
-    # 후보 계산과 같은 전처리(가장 큰 조각만 남기기)를 거쳐야 좌표계가 맞는다.
-    largest, _, _ = keep_largest_component(cropped_mesh)
+    # 후보 계산과 같은 전처리(발이 든 조각만 남기기)를 거쳐야 좌표계가 맞는다.
+    largest, _, _ = keep_foot_component(cropped_mesh, focus_points)
 
     _write_progress(job_dir, "candidates", "발바닥 방향 후보를 계산하는 중...")
     # 크롭에는 발 옆 배경이 딸려올 수 있어, 접점 수는 "확실한 발" 근처 표면으로만 센다.

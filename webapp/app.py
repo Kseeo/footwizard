@@ -195,9 +195,17 @@ def api_align_for_cut(job_id):
         # 그 아래로 딸려온 배경을 잘라낸다(예전 작업 폴더엔 없을 수 있음).
         focus_path = d / "1a_focus_points.npy"
         focus_points = np.load(focus_path) if focus_path.exists() else None
-        aligned = align_for_manual_cut(
+        aligned, aligned_focus = align_for_manual_cut(
             mesh, down_direction=np.array(down_direction, dtype=np.float64), focus_points=focus_points,
+            return_focus_points=True,
         )
+        # 4단계(cut_and_save)도 조각 선택/접지를 발 기준으로 하도록 정렬 좌표계의
+        # 점들을 남긴다. 방향을 다시 고르면 이전 것이 남지 않게 없을 땐 지운다.
+        aligned_focus_path = d / "3_focus_points.npy"
+        if aligned_focus is not None:
+            np.save(aligned_focus_path, aligned_focus)
+        else:
+            aligned_focus_path.unlink(missing_ok=True)
 
         # 실제 절단은 이 고해상도 원본으로 한다.
         out_path = d / "3_aligned_for_cut.glb"
@@ -241,15 +249,19 @@ def api_cut_and_save(job_id):
         quat = args.get("quat")  # three.js Quaternion.toArray() = [x,y,z,w]
 
         aligned = trimesh.load(d / "3_aligned_for_cut.glb", force="mesh", process=False)
+        focus_path = d / "3_focus_points.npy"
+        focus_points = np.load(focus_path) if focus_path.exists() else None
         if quat:
             # three.js가 쓴 쿼터니언을 그대로 적용(각도 재계산 없이 뷰어와 저장
             # 결과가 어긋나지 않게) -- trimesh는 [w,x,y,z] 순서라 재배열.
             x, y, z, w = quat
             rot = trimesh.transformations.quaternion_matrix([w, x, y, z])
             aligned.apply_transform(rot)
+            if focus_points is not None:
+                focus_points = trimesh.transformations.transform_points(focus_points, rot)
         result = cut_and_finish_mesh(
             aligned, cut_y=float(cut_y), reference_length_mm=reference_length_mm,
-            z_up=False, floor_contact_tolerance_mm=2.0,
+            z_up=False, floor_contact_tolerance_mm=2.0, focus_points=focus_points,
         )
 
         out_path = d / "4_final.glb"

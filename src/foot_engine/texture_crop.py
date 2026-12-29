@@ -270,7 +270,9 @@ def _typical_spacing(points: np.ndarray, tree: cKDTree | None = None) -> float:
     return spacing
 
 
-def _close_gaps(points: np.ndarray, mask: np.ndarray, *, radius_mult: float = 15.0) -> np.ndarray:
+def _close_gaps(
+    points: np.ndarray, mask: np.ndarray, *, radius_mult: float = 15.0, spacing: float | None = None,
+) -> np.ndarray:
     """`mask`를 공간적으로 닫힘(팽창 후 침식) 처리해 작은 빈틈만 메운다.
 
     다중뷰 투표는 "관측 안 됨/애매함"으로 생긴 진짜 빈 구멍을 남기는데,
@@ -282,9 +284,11 @@ def _close_gaps(points: np.ndarray, mask: np.ndarray, *, radius_mult: float = 15
         points: 정점 좌표.
         mask: 채택된(True) 정점 표시.
         radius_mult: 메울 빈틈의 최대 반경(전형적 정점 간격의 배수).
+        spacing: 이미 잰 전형적 정점 간격(없으면 여기서 잰다).
     """
-    tree = cKDTree(points)
-    radius = _typical_spacing(points, tree) * radius_mult
+    if spacing is None:
+        spacing = _typical_spacing(points)
+    radius = spacing * radius_mult
 
     fg_idx = np.where(mask)[0]
     if len(fg_idx) == 0:
@@ -305,6 +309,51 @@ def _close_gaps(points: np.ndarray, mask: np.ndarray, *, radius_mult: float = 15
     eroded = dilated.copy()
     eroded[dilated_idx[dist_to_bg <= radius]] = False
     return eroded
+
+
+def _voted_cluster_of_foot(
+    points: np.ndarray,
+    mask: np.ndarray,
+    confidence: np.ndarray,
+    *,
+    radius_mult: float = 10.0,
+    spacing: float | None = None,
+) -> np.ndarray:
+    """`mask`(득표 통과 정점)를 공간 반경으로 묶어, "확실한 발"
+    (`confident_skin_points()`)이 든 덩어리만 남긴 마스크를 반환한다.
+
+    빈틈 닫힘(`_close_gaps()`) *전에* 불러야 한다 -- 발 옆 배경(나무 받침대,
+    바닥 등)도 군데군데 피부로 득표하는데, 닫힘은 득표 조각 사이를 반경의
+    두 배까지 이어 붙이므로, 그대로 닫으면 발과 떨어진 배경 조각까지 한
+    덩어리로 메워져 배경이 발보다 커진다. 발과 이어진 득표 덩어리만 남기고
+    닫으면 발 안쪽의 빈틈(득표 없는 발바닥/뒷꿈치)만 메워진다.
+
+    "확실한 발"이 없으면(득표율이 전부 낮음) 가장 큰 덩어리를 남긴다.
+    """
+    idx = np.where(mask)[0]
+    if len(idx) <= 1:
+        return mask
+    if spacing is None:
+        spacing = _typical_spacing(points)
+    voted = points[idx]
+    tree = cKDTree(voted)
+    pairs = tree.query_pairs(max(spacing * radius_mult, 1e-9), output_type="ndarray")
+    if len(pairs) == 0:
+        return mask
+    graph = sp.coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(len(idx), len(idx)))
+    n_clusters, labels = csg.connected_components(graph, directed=False)
+    if n_clusters <= 1:
+        return mask
+
+    core = confident_skin_points(points, confidence, spacing=spacing)
+    if len(core) > 0:
+        _, nearest = tree.query(core, k=1)
+        best = int(np.bincount(labels[nearest], minlength=n_clusters).argmax())
+    else:
+        best = int(np.bincount(labels).argmax())
+    out = np.zeros(len(points), dtype=bool)
+    out[idx[labels == best]] = True
+    return out
 
 
 def _largest_spatial_cluster(points: np.ndarray, *, radius_mult: float = 10.0) -> np.ndarray:
@@ -438,9 +487,17 @@ def extract_by_skin_vote(
         else:
             print(f"[texture_crop] 2차(확대) 투표 결과가 비어 1차 결과를 씁니다(렌더 실패 {fine_failed}/{n_views})")
 
-    n_closed = n_voted
+    # 발과 떨어진 득표 조각(피부색 배경)은 빈틈 닫힘 전에 버린다 -- 닫힘이
+    # 그 조각까지 이어 붙여 배경을 통째로 끌고 오는 걸 막는다.
+    spacing = _typical_spacing(mesh.vertices)
+    fg = _voted_cluster_of_foot(
+        mesh.vertices, fg, confidence, radius_mult=spatial_cluster_radius_mult, spacing=spacing,
+    )
+    n_foot_cluster = int(fg.sum())
+
+    n_closed = n_foot_cluster
     if close_gap_radius_mult > 0:
-        fg = _close_gaps(mesh.vertices, fg, radius_mult=close_gap_radius_mult)
+        fg = _close_gaps(mesh.vertices, fg, radius_mult=close_gap_radius_mult, spacing=spacing)
         n_closed = int(fg.sum())
 
     fg_idx = np.where(fg)[0]
@@ -457,7 +514,8 @@ def extract_by_skin_vote(
 
     print(
         f"[texture_crop] 다중뷰 피부투표: 정점 {len(mesh.vertices):,} -> "
-        f"1차 통과 {n_coarse:,} -> 2차 통과 {n_voted:,} -> 빈틈닫힘 {n_closed:,} -> "
+        f"1차 통과 {n_coarse:,} -> 2차 통과 {n_voted:,} -> 발 덩어리 {n_foot_cluster:,} -> "
+        f"빈틈닫힘 {n_closed:,} -> "
         f"최대덩어리+용접 {len(welded.vertices):,}"
     )
     return TextureCropResult(
@@ -474,12 +532,14 @@ def confident_skin_points(
     min_confidence: float = 0.5,
     erode_radius_mult: float = 3.0,
     cluster_radius_mult: float = 3.0,
+    spacing: float | None = None,
 ) -> np.ndarray:
     """득표율이 높은 정점 중 한 덩어리로 뭉친 "확실한 발" 점들의 좌표를 반환한다.
 
-    크롭 결과에는 빈틈 메움 때문에 발 옆 배경(바닥, 의자, 옷)이 딸려온다 --
-    발 자체도 득표가 0인 부위가 있어 크롭 단계에서는 둘을 가를 수 없다. 대신
-    방향 탐지처럼 배경에 민감한 계산이 "발이 어디인가"를 따로 알 수 있게 한다.
+    크롭 결과에는 발에 맞닿은 배경(바닥, 의자, 옷)이 딸려올 수 있고, 발
+    자체도 득표가 0인 부위(발바닥/뒷꿈치)가 있어 득표율만으로는 둘을 완전히
+    가를 수 없다. 그래서 크롭(어느 득표 덩어리가 발인가)과 그 뒤 단계(방향
+    탐지, 발바닥 높이, 조각 선택)가 "발이 어디인가"를 따로 알 수 있게 한다.
 
     득표율이 낮은 정점에 가까운 테두리를 깎은 뒤(가는 띠로 이어진 오검출
     조각이 떨어짐) 가장 큰 덩어리만 남긴다. 조건을 만족하는 점이 없으면 빈 배열.
@@ -487,7 +547,8 @@ def confident_skin_points(
     strong = skin_confidence >= min_confidence
     if not strong.any():
         return np.empty((0, 3))
-    spacing = _typical_spacing(points)
+    if spacing is None:
+        spacing = _typical_spacing(points)
     core = points[strong]
     if (~strong).any():
         dist_to_weak, _ = cKDTree(points[~strong]).query(core, k=1)

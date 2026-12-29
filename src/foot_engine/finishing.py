@@ -12,6 +12,7 @@ import numpy as np
 import scipy.sparse as sp
 import trimesh
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
 #: `smooth_high_curvature_regions()` 기본 강도(곡률 백분위 임계값).
 DEFAULT_CURVATURE_PERCENTILE = 60.0
@@ -37,6 +38,46 @@ def keep_largest_component(mesh: trimesh.Trimesh) -> tuple[trimesh.Trimesh, int,
         return mesh, total_faces, total_faces
     largest = max(components, key=lambda c: len(c.faces))
     return largest, total_faces, len(largest.faces)
+
+
+def count_points_on_mesh(mesh: trimesh.Trimesh, points: np.ndarray, *, tolerance_edge_mult: float = 5.0) -> int:
+    """`points` 중 `mesh` 표면에 얹힌(가장 가까운 정점이 모서리 길이의
+    `tolerance_edge_mult`배 안) 점의 개수."""
+    if len(points) == 0 or len(mesh.vertices) == 0 or len(mesh.faces) == 0:
+        return 0
+    tolerance = float(np.median(mesh.edges_unique_length)) * tolerance_edge_mult
+    dist, _ = cKDTree(mesh.vertices).query(points, k=1, distance_upper_bound=tolerance)
+    return int(np.isfinite(dist).sum())
+
+
+def keep_foot_component(
+    mesh: trimesh.Trimesh,
+    focus_points: np.ndarray | None,
+    *,
+    min_focus_points: int = 20,
+) -> tuple[trimesh.Trimesh, int, int]:
+    """"확실한 발" 점들(`texture_crop.confident_skin_points()`)이 가장 많이
+    얹힌 연결 요소만 남긴다.
+
+    `keep_largest_component()`는 "가장 큰 조각 = 발"이라고 가정해, 배경
+    조각이 발보다 크면 발을 버리고 배경을 남긴다. 발이 어디인지 아는
+    경우에는 크기 대신 그 점들로 고른다. `focus_points`가 없거나 어느
+    조각에도 안 얹히면 `keep_largest_component()`와 같다.
+
+    Returns:
+        (필터링된 메쉬, 원본 face 수, 남은 face 수).
+    """
+    if focus_points is None or len(focus_points) < min_focus_points:
+        return keep_largest_component(mesh)
+    total_faces = len(mesh.faces)
+    components = mesh.split(only_watertight=False)
+    if len(components) <= 1:
+        return mesh, total_faces, total_faces
+    counts = [count_points_on_mesh(c, focus_points) for c in components]
+    if max(counts) == 0:
+        return keep_largest_component(mesh)
+    chosen = components[int(np.argmax(counts))]
+    return chosen, total_faces, len(chosen.faces)
 
 
 def fill_small_holes(

@@ -35,7 +35,7 @@ from .align import (
 )
 from .crop import _remove_vertices
 from .branch_cut import pick_most_foot_like, suggest_neck_components
-from .finishing import keep_largest_component, postprocess_mesh
+from .finishing import count_points_on_mesh, keep_foot_component, postprocess_mesh
 from .geometry import measured_length
 from .texture_crop import confident_skin_points, extract_by_skin_vote, load_textured_mesh
 
@@ -102,13 +102,15 @@ def align_for_manual_cut(
     down_direction: np.ndarray,
     focus_points: np.ndarray | None = None,
     below_sole_margin_ratio: float = 0.015,
-) -> trimesh.Trimesh:
+    return_focus_points: bool = False,
+) -> trimesh.Trimesh | tuple[trimesh.Trimesh, np.ndarray | None]:
     """마법사 3단계(절단 위치): 배경 파편을 지우고 발바닥 방향으로 정렬만
     한다(자르기/스케일은 다음 단계).
 
     `focus_points`가 있으면 발바닥이 Y=0에 오도록 옮기고, 그보다 아래로
     늘어진 배경 조각은 잘라낸다 -- 안 그러면 가장 낮은 배경이 "바닥"이 돼
-    발이 공중에 뜬다.
+    발이 공중에 뜬다. 조각이 여럿으로 갈리면 크기가 아니라 `focus_points`가
+    든 조각을 발로 남긴다.
 
     Args:
         cropped_mesh: `crop_foot_mesh()`가 만든 크롭 결과.
@@ -117,25 +119,29 @@ def align_for_manual_cut(
             발" 점들(크롭 메쉬와 같은 좌표계).
         below_sole_margin_ratio: 발바닥 아래로 이만큼(발 길이 대비)은 남긴다
             (발바닥 높이 추정 오차로 뒷꿈치 끝이 깎이지 않게).
+        return_focus_points: True면 정렬 좌표계로 옮긴 `focus_points`도 같이
+            돌려준다(`cut_and_finish_mesh(focus_points=...)`에 넘길 것). 없으면 None.
     """
-    mesh, _, _ = keep_largest_component(cropped_mesh)
+    mesh, _, _ = keep_foot_component(cropped_mesh, focus_points)
     aligned = align_sole_down(mesh, down_direction=down_direction)
     if focus_points is None or len(focus_points) < 50:
-        return aligned
+        return (aligned, None) if return_focus_points else aligned
 
     origin, axes = sole_down_frame(mesh, down_direction=down_direction)
-    sole_y = find_sole_level(aligned, focus_points=(np.asarray(focus_points) - origin) @ axes)
+    aligned_focus = (np.asarray(focus_points, dtype=np.float64) - origin) @ axes
+    sole_y = find_sole_level(aligned, focus_points=aligned_focus)
     aligned.apply_translation([0.0, -sole_y, 0.0])
+    aligned_focus = aligned_focus - [0.0, sole_y, 0.0]
 
     margin = float(np.ptp(aligned.vertices[:, 0])) * below_sole_margin_ratio
     keep = aligned.vertices[:, 1] >= -margin
     if not keep.all():
         n_before = len(aligned.vertices)
-        trimmed, _, _ = keep_largest_component(_remove_vertices(aligned, keep))
+        trimmed, _, _ = keep_foot_component(_remove_vertices(aligned, keep), aligned_focus)
         if len(trimmed.faces) > 0:
             aligned = trimmed
             print(f"[align] 발바닥 아래 배경 제거: 정점 {n_before:,} -> {len(aligned.vertices):,}")
-    return aligned
+    return (aligned, aligned_focus) if return_focus_points else aligned
 
 
 def cut_and_finish_mesh(
@@ -157,14 +163,19 @@ def cut_and_finish_mesh(
     floor_contact_tolerance_mm: float | None = 2.0,
     target_vertices: int | None = DEFAULT_TARGET_VERTICES,
     decimate_smooth_after: bool = True,
+    focus_points: np.ndarray | None = None,
 ) -> FootPipelineResult:
     """마법사 4단계("저장" 버튼): `align_for_manual_cut()`이 만든 메쉬를
     사람이 고른 `cut_y` 높이에서 자르고 스케일+정리+스무딩+해상도 맞춤까지
     마무리한다.
 
     스무딩은 절단 전에 하고(먼저 표면을 매끈하게 만들면 절단면 자체가
-    깨끗하게 나옴), 스케일은 절단 후에 계산한다(절단 전 길이엔 다리까지
-    포함돼 있어 발 길이 기준으로 못 씀).
+    깨끗하게 나옴), 스케일은 절단과 파편 정리가 다 끝난 뒤에 계산한다(그
+    전 길이엔 다리나 배경 조각까지 포함돼 있어 발 길이 기준으로 못 씀).
+
+    `focus_points`("확실한 발")가 있으면 조각을 고르는 모든 단계(부유 파편,
+    절단 후 조각, 목에서 갈린 조각)와 바닥 접지를 "가장 큰 조각/가장 낮은
+    점" 대신 그 점들 기준으로 한다 -- 배경 조각이 발보다 커도 발이 남는다.
 
     Args:
         aligned_mesh: `align_for_manual_cut()`의 결과.
@@ -178,11 +189,20 @@ def cut_and_finish_mesh(
         target_vertices: 최종 정점 수를 이 값 근방으로 맞춘다(`decimate_mesh()`).
             None이면 축약하지 않는다.
         decimate_smooth_after: 축약 직후 마감 스무딩을 할지.
+        focus_points: `align_for_manual_cut(return_focus_points=True)`가 준
+            점들(`aligned_mesh`와 같은 좌표계 -- 뷰어에서 기울였으면 같은
+            회전을 적용한 것).
     """
+    has_focus = focus_points is not None and len(focus_points) >= 50
+    focus = np.asarray(focus_points, dtype=np.float64) if has_focus else None
+
     mesh = aligned_mesh
+    if has_focus:
+        mesh, _, _ = keep_foot_component(mesh, focus)
     if postprocess:
         mesh, _ = postprocess_mesh(
             mesh,
+            keep_largest=not has_focus,
             sand_iterations=sand_iterations,
             curvature_iterations=curvature_iterations,
             finish_smooth_iterations=finish_smooth_iterations,
@@ -191,8 +211,23 @@ def cut_and_finish_mesh(
             fill_round_holes_min_circularity=fill_round_holes_min_circularity,
         )
 
-    mesh = cut_at_height(mesh, cut_y)
-    mesh = prune_far_fragments(mesh)
+    mesh = cut_at_height(mesh, cut_y, focus_points=focus)
+    mesh = prune_far_fragments(mesh, focus_points=focus)
+
+    if prune_neck_fragments:
+        n_before = len(mesh.vertices)
+        components = suggest_neck_components(mesh, **(prune_neck_fragments_kwargs or {}))
+        if len(components) > 1:
+            on_foot = [count_points_on_mesh(c.mesh, focus) for c in components] if has_focus else []
+            if on_foot and max(on_foot) > 0:
+                chosen, how = components[int(np.argmax(on_foot))], "발 위치"
+            else:
+                chosen, how = pick_most_foot_like(components), "발 모양 점수"
+            mesh = chosen.mesh
+            print(
+                f"[cut] 목(neck) 감지로 파편 조각 분리: {len(components)}개 중 "
+                f"{how}로 채택(정점 {n_before:,} -> {len(mesh.vertices):,})"
+            )
 
     resolved_reference_length_mm = reference_length_mm
     if resolved_reference_length_mm is None:
@@ -208,22 +243,13 @@ def cut_and_finish_mesh(
         f"[스케일] 메쉬 자체 PCA 길이 {own_length:.4f}(입력 메쉬 임의 단위) -> "
         f"{resolved_reference_length_mm:.1f}mm 기준(x{scale_factor:.4f})"
     )
-
-    if prune_neck_fragments:
-        n_before = len(mesh.vertices)
-        components = suggest_neck_components(mesh, **(prune_neck_fragments_kwargs or {}))
-        if len(components) > 1:
-            chosen = pick_most_foot_like(components)
-            mesh = chosen.mesh
-            print(
-                f"[cut] 목(neck) 감지로 파편 조각 분리: {len(components)}개 중 "
-                f"발 모양 점수로 채택(정점 {n_before:,} -> {len(mesh.vertices):,})"
-            )
+    if has_focus:
+        focus = focus * scale_factor
 
     if target_vertices is not None:
         mesh = decimate_mesh(mesh, target_vertices=target_vertices, smooth_after=decimate_smooth_after)
 
-    mesh = rest_on_floor(mesh)
+    mesh = rest_on_floor(mesh, focus_points=focus)
 
     floor_contact_mask: np.ndarray | None = None
     if floor_contact_tolerance_mm is not None:

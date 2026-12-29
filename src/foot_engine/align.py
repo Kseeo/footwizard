@@ -14,7 +14,7 @@ import numpy as np
 import trimesh
 from scipy.spatial import cKDTree
 
-from .finishing import finish_smooth_mesh, keep_largest_component
+from .finishing import finish_smooth_mesh, keep_foot_component
 from .geometry import pca_axes
 
 #: 자기신고 발길이 없을 때 쓰는 임시 스케일 기준값(mm). 절대 축척 아님.
@@ -113,7 +113,7 @@ def sole_direction_candidates_for_mesh(
     min_focus_samples: int = 1_000,
     **kwargs,
 ) -> list[SoleDirectionCandidate]:
-    """`align_sole_down()`이 직접 보는 것과 같은 전처리(`keep_largest_component`)를
+    """`align_sole_down()`이 직접 보는 것과 같은 전처리(`keep_foot_component`)를
     거친 뒤 후보를 계산한다 -- 여기서 받은 방향을 그대로
     `align_sole_down(down_direction=...)`에 넣어도 좌표계(중심점/길이축)가
     어긋나지 않도록 보장하는 용도.
@@ -128,7 +128,7 @@ def sole_direction_candidates_for_mesh(
         focus_radius_ratio: 가깝다고 볼 거리(`focus_points`의 최장축 길이 대비).
         min_focus_samples: 걸러낸 표면 샘플이 이보다 적으면 거르지 않는다.
     """
-    mesh, _, _ = keep_largest_component(mesh)
+    mesh, _, _ = keep_foot_component(mesh, focus_points)
     centroid = mesh.vertices.mean(axis=0)
     c = mesh.vertices - centroid
     length_axis = pca_axes(c)[:, 0]
@@ -242,10 +242,12 @@ def prune_far_fragments(
     *,
     distance_percentile: float = 95.0,
     margin_mult: float = 1.4,
+    focus_points: np.ndarray | None = None,
 ) -> trimesh.Trimesh:
     """`align_sole_down()` 이후(X=길이축, Z=너비축) 발 몸통에서 수평으로 멀리
     떨어진 정점(배경 파편이 얇은 다리로 이어져 위상적으로는 안 떨어지는
-    경우)을 잘라내고 다시 최대 연결요소만 남긴다.
+    경우)을 잘라내고 다시 발이 든 연결요소만 남긴다(`focus_points`가 없으면
+    가장 큰 연결요소).
     """
     v = mesh.vertices
     center = np.median(v[:, [0, 2]], axis=0)  # X=길이, Z=너비 (align_sole_down 직후 관례)
@@ -260,7 +262,7 @@ def prune_far_fragments(
     out.update_faces(face_mask)
     out.remove_unreferenced_vertices()
 
-    out, faces_before, faces_after = keep_largest_component(out)
+    out, faces_before, faces_after = keep_foot_component(out, focus_points)
     if faces_after < faces_before or not keep.all():
         print(
             f"[정리] 발에서 수평으로 멀리 떨어진 파편 제거: 정점 {len(mesh.vertices):,} -> "
@@ -269,15 +271,18 @@ def prune_far_fragments(
     return out
 
 
-def cut_at_height(mesh: trimesh.Trimesh, y: float) -> trimesh.Trimesh:
+def cut_at_height(mesh: trimesh.Trimesh, y: float, *, focus_points: np.ndarray | None = None) -> trimesh.Trimesh:
     """align_sole_down() 직후(Y=높이축) 호출 전제 -- 폭곡선 추정 없이 Y=y에서
     그냥 수평으로 자른다(사람이 3D로 보고 위치를 직접 고르는 UI용).
+
+    자른 뒤 조각이 여럿이면 `focus_points`("확실한 발")가 든 조각을 남긴다
+    (없으면 가장 큰 조각).
     """
     trimmed = mesh.slice_plane([0.0, y, 0.0], [0.0, -1.0, 0.0], cap=True)
     if trimmed is None or len(trimmed.vertices) == 0:
         print("[cut] 절단 결과가 비어 원본을 유지합니다")
         return mesh
-    trimmed, faces_before, faces_after = keep_largest_component(trimmed)
+    trimmed, faces_before, faces_after = keep_foot_component(trimmed, focus_points)
     if faces_after < faces_before:
         print(f"[cut] 절단 후 부유 조각 제거: 면 {faces_before:,} -> {faces_after:,}")
     print(f"[cut] Y={y:.4g}에서 절단 (정점 {len(mesh.vertices):,} -> {len(trimmed.vertices):,})")
@@ -290,8 +295,15 @@ def rest_on_floor(
     floor_percentile: float = 0.5,
     n_surface_samples: int = 20_000,
     rng: np.random.Generator | None = None,
+    focus_points: np.ndarray | None = None,
+    below_sole_ratio: float = 0.015,
 ) -> trimesh.Trimesh:
     """발바닥이 Y=0에 오도록 Y축으로만 평행이동한다.
+
+    - `focus_points`("확실한 발", 메쉬와 같은 좌표계)가 있으면 발 기준
+      발바닥 높이(`find_sole_level()`)보다 `below_sole_ratio`(발 길이 대비)
+      넘게 아래에 있는 표면은 바닥 계산에서 뺀다 -- 발 아래로 늘어진 배경
+      조각이 바닥이 돼 발이 뜨는 걸 막는다.
 
     - 단일 최저 정점이 아닌 floor_percentile 백분위 기준(노이즈 스파이크
       하나에 전체 메쉬가 매달리는 문제 방지).
@@ -302,6 +314,12 @@ def rest_on_floor(
     if rng is None:
         rng = np.random.default_rng(0)
     surface_points, _ = trimesh.sample.sample_surface(mesh, n_surface_samples, seed=rng)
+    if focus_points is not None and len(focus_points) >= 50:
+        sole_y = find_sole_level(mesh, focus_points=focus_points)
+        slack = float(np.ptp(mesh.vertices[:, 0])) * below_sole_ratio
+        of_foot = surface_points[:, 1] >= sole_y - slack
+        if int(of_foot.sum()) >= 1_000:
+            surface_points = surface_points[of_foot]
     floor_y = float(np.percentile(surface_points[:, 1], floor_percentile))
     resting = mesh.copy()
     resting.apply_translation([0.0, -floor_y, 0.0])
