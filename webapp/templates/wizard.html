@@ -593,14 +593,35 @@ $("btnBackTo2").onclick = () => setStep(2);
 
 // ---------- 3단계: three.js 절단 미리보기 ----------
 let scene, camera, renderer, controls, cutPlaneMesh, loadedMesh, floorGrid;
+let cutFrameId = 0;
 
 function resizeCutViewer() {
   // 패널이 hidden이면 크기가 0이라 건너뛴다 -- loadCutViewer()가 나중에 다시 부름.
   const el = $("cutViewport");
-  if (!el.clientWidth || !el.clientHeight) return;
+  if (!renderer || !el.clientWidth || !el.clientHeight) return;
   camera.aspect = el.clientWidth / el.clientHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(el.clientWidth, el.clientHeight);
+}
+
+window.addEventListener("resize", resizeCutViewer);
+
+// 뷰어를 통째로 버린다. OrbitControls는 회전 관성 등을 내부에 들고 있어서,
+// 드래그가 안 끝난 채 패널이 숨겨지면(높이 0으로 나눔) 그 값이 NaN이 된 뒤
+// 카메라 위치를 다시 잡아도 풀리지 않는다 -- 다음 작업에서 발이 안 보인다.
+// WebGL 컨텍스트가 끊긴 캔버스도 마찬가지라, 재사용하지 않고 매번 새로 만든다.
+function disposeCutViewer() {
+  if (!renderer) return;
+  cancelAnimationFrame(cutFrameId);
+  controls.dispose();
+  scene.traverse((o) => {
+    if (o.geometry) o.geometry.dispose();
+    if (o.material) [].concat(o.material).forEach((m) => m.dispose());
+  });
+  renderer.dispose();
+  renderer.forceContextLoss(); // 브라우저의 컨텍스트 개수 제한에 쌓이지 않게 바로 반납
+  renderer.domElement.remove();
+  scene = camera = renderer = controls = cutPlaneMesh = loadedMesh = floorGrid = null;
 }
 
 function initCutViewer() {
@@ -644,19 +665,17 @@ function initCutViewer() {
   floorGrid = new THREE.GridHelper(1, 20, 0x94a3b8, 0xcbd5e1);
   scene.add(floorGrid);
 
-  window.addEventListener("resize", resizeCutViewer);
-
   (function animate() {
-    requestAnimationFrame(animate);
+    cutFrameId = requestAnimationFrame(animate);
     controls.update();
     renderer.render(scene, camera);
   })();
 }
 
 async function loadCutViewer(glbUrl) {
-  if (!renderer) initCutViewer();
+  disposeCutViewer(); // 이전 작업/방향의 뷰어 상태를 물려받지 않게
+  initCutViewer();
   resizeCutViewer(); // 패널이 막 보이게 된 뒤라 여기서 실제 크기로 맞춰야 함
-  if (loadedMesh) { scene.remove(loadedMesh); loadedMesh = null; }
 
   const loader = new GLTFLoader();
   const gltf = await loader.loadAsync(glbUrl);
@@ -757,6 +776,7 @@ $("btnSave").onclick = async () => {
 $("btnRestart").onclick = () => {
   jobId = null; candidates = []; candIndex = 0; visibleCount = CAND_BATCH; croppedFile = null; pendingFile = null;
   fileInput.value = ""; $("fname").textContent = ""; $("btnToStep2").disabled = true;
+  disposeCutViewer();
   setStatus("status1", ""); setStatus("status2", ""); setStatus("status3", ""); setStatus("status4", "");
   setStep(1);
 };
