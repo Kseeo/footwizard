@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
-from flask import Flask, jsonify, render_template, request, send_from_directory
+from flask import Flask, jsonify, make_response, render_template, request, send_from_directory
 
 import gnn_predict
 
@@ -104,7 +104,10 @@ def write_meta(d: Path, **updates) -> dict:
 @app.route("/")
 def wizard():
     """사용자용 마법사 화면(업로드 -> 방향 선택 -> 절단 -> 저장), 한 번에 한 단계만 크게."""
-    return render_template("wizard.html")
+    # 배포 뒤 브라우저가 저장해 둔 옛 화면이 새 API와 섞여 돌지 않게 매번 새로 받게 한다.
+    response = make_response(render_template("wizard.html"))
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.route("/api/upload", methods=["POST"])
