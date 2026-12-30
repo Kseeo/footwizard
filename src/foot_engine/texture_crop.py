@@ -29,6 +29,14 @@ from scipy.spatial import cKDTree
 from .crop import _remove_vertices
 from .skin_mask import load_skin_segmenter, skin_only_mask
 
+#: 렌더 한 장을 이 방향들(90도 단위)로 돌려 피부를 판정하고 합친다. 가상 카메라는
+#: 발을 온갖 각도로 찍는데 분할 모델은 똑바로 선 사람만 잘 알아봐서, 한 방향으로만
+#: 보면 발의 한쪽 면 전체가 "옷"으로 투표돼 크롭에서 사라진다.
+SKIN_ROTATIONS = (0, 1, 2, 3)
+#: 위 방향들 중 피부로 봐야 하는 최소 개수. 1이면 피부색 천/나무 의자까지 딸려오고,
+#: 2면 발은 거의 그대로 살면서 그런 배경은 대부분 빠진다.
+SKIN_MIN_AGREE = 2
+
 
 def load_textured_mesh(path) -> trimesh.Trimesh:
     """Scene(멀티 지오메트리)이든 단일 메쉬든 텍스처를 보존한 채 하나의 Trimesh로 합친다."""
@@ -223,7 +231,7 @@ def multiview_skin_vote(
     for cam_to_world, img in zip(cam_transforms, images):
         if img is None:
             continue
-        mask = skin_only_mask(segmenter, img, erode=erode)
+        mask = skin_only_mask(segmenter, img, erode=erode, rotations=SKIN_ROTATIONS, min_agree=SKIN_MIN_AGREE)
 
         u, px_v, z_cam = _project(v, cam_to_world, K)
         view_dir = cam_to_world[:3, 3] - v
@@ -377,6 +385,43 @@ def _largest_spatial_cluster(points: np.ndarray, *, radius_mult: float = 10.0) -
     return np.where(labels == biggest_label)[0]
 
 
+def _restore_enclosed_holes(mesh: trimesh.Trimesh, keep: np.ndarray, *, max_ratio: float = 0.1) -> np.ndarray:
+    """크롭에서 빠졌지만 사방이 크롭으로 둘러싸인 원본 표면을 되살린 마스크를 반환한다.
+
+    빠진 정점들을 원본 메쉬의 연결로 묶으면 배경은 하나의 큰 덩어리로 이어지고,
+    발 안쪽의 구멍은 크롭하고만 맞닿은 작은 덩어리로 남는다. 후자만 되살린다 --
+    새 표면을 지어내지 않고 원본 그대로 복구하므로 형태가 왜곡되지 않는다.
+
+    Args:
+        keep: 크롭에 남긴 정점 표시.
+        max_ratio: 되살릴 덩어리의 최대 크기(남긴 정점 수 대비).
+    """
+    # UV 이음매에서 복제된 정점을 위치로 합쳐야 연결이 끊기지 않는다.
+    _, welded = np.unique(np.asarray(mesh.vertices), axis=0, return_inverse=True)
+    welded = welded.reshape(-1)
+    n = int(welded.max()) + 1
+    kept = np.zeros(n, dtype=bool)
+    kept[welded[keep]] = True
+
+    faces = welded[mesh.faces]
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    edges = edges[edges[:, 0] != edges[:, 1]]
+    edges, n_faces = np.unique(edges, axis=0, return_counts=True)
+
+    inner = edges[~kept[edges].any(axis=1)]
+    graph = sp.coo_matrix((np.ones(len(inner)), (inner[:, 0], inner[:, 1])), shape=(n, n))
+    n_groups, labels = csg.connected_components(graph, directed=False)
+
+    enclosed = np.bincount(labels[~kept], minlength=n_groups) <= max_ratio * kept.sum()
+    touches = np.zeros(n_groups, dtype=bool)
+    border = edges[kept[edges].sum(axis=1) == 1]
+    touches[labels[np.where(kept[border[:, 0]], border[:, 1], border[:, 0])]] = True
+    # 원본 메쉬의 끝(열린 모서리)에 닿은 덩어리는 둘러싸인 구멍이 아니라 가장자리 조각이다.
+    enclosed[labels[edges[n_faces == 1].ravel()]] = False
+    restore = ~kept & enclosed[labels] & touches[labels]
+    return keep | restore[welded]
+
+
 def _weld_uv_seams(mesh: trimesh.Trimesh) -> trimesh.Trimesh:
     """UV/노멀이 달라 복제된, 같은 3D 위치의 정점들을 하나로 합친다.
 
@@ -506,6 +551,9 @@ def extract_by_skin_vote(
 
     final_mask = np.zeros(len(mesh.vertices), dtype=bool)
     final_mask[keep_idx] = True
+    final_mask = _restore_enclosed_holes(mesh, final_mask)
+    n_restored = int(final_mask.sum()) - len(keep_idx)
+    keep_idx = np.where(final_mask)[0]
     cropped = _remove_vertices(mesh, final_mask)
     welded = _weld_uv_seams(cropped)
     # 용접으로 정점 순서/개수가 바뀌므로 득표율은 좌표로 다시 맞춘다.
@@ -515,7 +563,7 @@ def extract_by_skin_vote(
     print(
         f"[texture_crop] 다중뷰 피부투표: 정점 {len(mesh.vertices):,} -> "
         f"1차 통과 {n_coarse:,} -> 2차 통과 {n_voted:,} -> 발 덩어리 {n_foot_cluster:,} -> "
-        f"빈틈닫힘 {n_closed:,} -> "
+        f"빈틈닫힘 {n_closed:,} -> 둘러싸인 구멍 복구 +{n_restored:,} -> "
         f"최대덩어리+용접 {len(welded.vertices):,}"
     )
     return TextureCropResult(

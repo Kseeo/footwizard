@@ -48,17 +48,29 @@ def load_skin_segmenter(model_path: Path = DEFAULT_SKIN_MODEL_PATH):
     return vision.ImageSegmenter.create_from_options(options)
 
 
-def skin_only_mask(segmenter, bgr_image: np.ndarray, *, erode: int = 8) -> np.ndarray:
+def skin_only_mask(
+    segmenter, bgr_image: np.ndarray, *, erode: int = 8,
+    rotations: tuple[int, ...] = (0,), min_agree: int = 1,
+) -> np.ndarray:
     """이미지에서 "피부만" 바이너리 마스크(0/255)를 만든다.
     경계에서 `erode`px만큼 안쪽으로 깎아 옷과 피부의 경계선을 미리 제외한다.
+
+    Args:
+        rotations: 이미지를 90도씩 몇 번 돌려 판정할지의 목록. 이 모델은 똑바로
+            선 인물 사진으로 학습돼, 거꾸로/옆으로 놓인 발은 통째로 "옷"으로
+            판정하는 일이 잦다.
+        min_agree: `rotations` 중 이만큼 이상이 피부로 본 픽셀만 피부로 친다.
     """
     import mediapipe as mp
 
     rgb = cv2.cvtColor(bgr_image, cv2.COLOR_BGR2RGB)
-    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-    result = segmenter.segment(mp_image)
-    cat_mask = result.category_mask.numpy_view()
-    skin = np.isin(cat_mask, list(SKIN_CLASS_IDS)).astype(np.uint8) * 255
+    n_skin = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    for k in rotations:
+        rotated = np.ascontiguousarray(np.rot90(rgb, k))
+        result = segmenter.segment(mp.Image(image_format=mp.ImageFormat.SRGB, data=rotated))
+        cat_mask = np.asarray(result.category_mask.numpy_view()).reshape(rotated.shape[:2])
+        n_skin += np.rot90(np.isin(cat_mask, list(SKIN_CLASS_IDS)), -k)
+    skin = (n_skin >= min(min_agree, len(rotations))).astype(np.uint8) * 255
     if erode > 0:
         kernel = np.ones((erode, erode), np.uint8)
         skin = cv2.erode(skin, kernel)
