@@ -353,6 +353,7 @@ import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 let jobId = null;
 let candidates = [];
+let candidatesRanked = false; // 템플릿 정합 순으로 정렬됐는지(1번이 추천)
 let candIndex = 0;
 let croppedFile = null;
 let yMin = 0, yMax = 1;
@@ -487,8 +488,21 @@ $("btnToStep2").onclick = async () => {
   try {
     const data = await uploadFileWithProgress("/api/upload", pendingFile, "status1", pendingFile.name);
     jobId = data.job_id;
-    await loadOrientationCandidates("status1");
-    setStep(2);
+    const orient = await loadOrientationCandidates("status1");
+    if (orient.confident) {
+      // 템플릿 정합이 확실하면 후보 고르기를 건너뛴다(3단계의 "방향 다시 고르기"로 돌아올 수 있음).
+      setStatus("status1", "추천 방향으로 정렬하는 중...");
+      try {
+        await alignAndGoCut(candidates[0]);
+      } catch (alignErr) {
+        setStep(2);
+        setStatus("status2", (alignErr.error || "자동 정렬 실패, 후보에서 직접 골라 주세요"), true);
+      }
+      setStatus("status1", "");
+    } else {
+      setStep(2);
+      setStatus("status2", "방향이 확실하지 않습니다. 발바닥이 아래로 향한 후보를 골라 주세요.");
+    }
   } catch (err) {
     setStatus("status1", (err.error || "업로드 실패"), true);
   }
@@ -514,11 +528,13 @@ async function loadOrientationCandidates(statusId) {
   }
   candidates = data.candidates;
   croppedFile = data.cropped_file;
+  candidatesRanked = !!data.template;
   candIndex = 0;
   visibleCount = Math.min(CAND_BATCH, candidates.length);
   renderCandidate();
   updateRecropButton();
   setStatus(statusId, "");
+  return data;
 }
 
 function updateRecropButton() {
@@ -532,7 +548,7 @@ function updateRecropButton() {
 function renderCandidate() {
   const c = candidates[candIndex];
   $("candImg").src = `/jobs/${jobId}/${c.thumbnail}?t=${Date.now()}`;
-  $("candScore").textContent = `#${c.index + 1} · 접점수 ${c.score}`;
+  $("candScore").textContent = `#${c.index + 1} · 접점수 ${c.score}` + (c.index === 0 && candidatesRanked ? " · 추천" : "");
   $("candPrev").disabled = candIndex === 0;
   $("candNext").disabled = candIndex === visibleCount - 1;
   $("btnToStep3").disabled = false;
@@ -564,25 +580,28 @@ $("btnRecrop").onclick = async () => {
   setBusy(btn, false, "다른 후보 더 보기(재크롭)");
 };
 
+async function alignAndGoCut(chosen) {
+  const data = await postJSON(`/api/align_for_cut/${jobId}`, {
+    cropped_file: croppedFile, down_direction: chosen.direction,
+  });
+  yMin = data.y_min; yMax = data.y_max;
+  // 패널이 실제로 화면에 그려진 뒤에 뷰어를 만들어야 캔버스가 바로 보인다.
+  setStep(3);
+  await nextPaint();
+  try {
+    await loadCutViewer(`/jobs/${jobId}/${data.preview_file}`);
+  } catch (viewerErr) {
+    setStep(2); // 뷰어 로드가 실패하면 메쉬 없는 빈 3단계에 남기지 않고 되돌아간다.
+    throw viewerErr;
+  }
+}
+
 $("btnToStep3").onclick = async () => {
   const btn = $("btnToStep3");
   setBusy(btn, true);
   setStatus("status2", "");
   try {
-    const chosen = candidates[candIndex];
-    const data = await postJSON(`/api/align_for_cut/${jobId}`, {
-      cropped_file: croppedFile, down_direction: chosen.direction,
-    });
-    yMin = data.y_min; yMax = data.y_max;
-    // 패널이 실제로 화면에 그려진 뒤에 뷰어를 만들어야 캔버스가 바로 보인다.
-    setStep(3);
-    await nextPaint();
-    try {
-      await loadCutViewer(`/jobs/${jobId}/${data.preview_file}`);
-    } catch (viewerErr) {
-      setStep(2); // 뷰어 로드가 실패하면 메쉬 없는 빈 3단계에 남기지 않고 되돌아간다.
-      throw viewerErr;
-    }
+    await alignAndGoCut(candidates[candIndex]);
   } catch (err) {
     setStatus("status2", (err.error || "정렬 실패"), true);
   }

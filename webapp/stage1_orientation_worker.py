@@ -26,6 +26,7 @@ import trimesh  # noqa: E402
 from foot_engine.align import align_sole_down, sole_direction_candidates_for_mesh  # noqa: E402
 from foot_engine.finishing import keep_foot_component  # noqa: E402
 from foot_engine.pipeline import crop_foot_mesh  # noqa: E402
+from foot_engine.sole_template import assess_ranking, rank_sole_directions  # noqa: E402
 
 
 def _write_progress(job_dir: Path, step: str, message: str, current: int | None = None, total: int | None = None) -> None:
@@ -76,14 +77,35 @@ def main() -> int:
     # 크롭에는 발 옆 배경이 딸려올 수 있어, 접점 수는 "확실한 발" 근처 표면으로만 센다.
     candidates = sole_direction_candidates_for_mesh(cropped_mesh, k=args.k, focus_points=focus_points)
 
-    info = {"cropped_file": out_cropped.name, "candidates": []}
-    for i, cand in enumerate(candidates):
+    # 발 템플릿 정합으로 후보를 오차 순으로 다시 세운다(1등 = 추천). 실패하면
+    # 접점 수 순서를 그대로 쓰고 추천 없음(confident=false)으로 둔다.
+    order = list(range(len(candidates)))
+    directions = [c.direction for c in candidates]
+    recommendation = {"confident": False, "margin": None, "relative_error": None, "template": None}
+    try:
+        sample, _ = trimesh.sample.sample_surface(largest, 20_000, seed=np.random.default_rng(0))
+        ranked = rank_sole_directions(np.asarray(sample), [c.direction for c in candidates])
+        order = [r.source_index for r in ranked]
+        # 1등은 정합된 템플릿의 방향을 쓴다(접점 수 후보보다 사람의 최종 조정에 가깝다).
+        # 나머지는 서로 충분히 떨어진 원래 후보를 그대로 둬야 다시 고를 때 선택지가 산다.
+        directions[order[0]] = ranked[0].direction
+        confident, margin = assess_ranking(ranked)
+        recommendation = {
+            "confident": bool(confident), "margin": float(margin),
+            "relative_error": float(ranked[0].relative_error), "template": ranked[0].template,
+        }
+    except Exception as exc:  # noqa: BLE001 -- 템플릿 문제로 마법사 전체가 멈추지 않게
+        print(f"template ranking failed, keep contact order: {exc}", file=sys.stderr)
+
+    info = {"cropped_file": out_cropped.name, "candidates": [], **recommendation}
+    for i, orig in enumerate(order):
+        cand = candidates[orig]
         _write_progress(
             job_dir, "rendering", "미리보기 렌더링 중...",
             current=i + 1, total=len(candidates),
         )
         try:
-            aligned = align_sole_down(largest, down_direction=cand.direction)
+            aligned = align_sole_down(largest, down_direction=directions[orig])
             thumb_name = f"1a_cand{i}.png"
             _render_preview(aligned, job_dir / thumb_name)
         except Exception as exc:
@@ -91,11 +113,14 @@ def main() -> int:
             continue
         info["candidates"].append({
             "index": i,
+            "contact_rank": orig + 1,
             "score": cand.score,
-            "direction": cand.direction.tolist(),
+            "direction": directions[orig].tolist(),
             "thumbnail": thumb_name,
         })
 
+    if info["candidates"] and info["candidates"][0]["index"] != 0:
+        info["confident"] = False  # 추천 1등의 렌더가 실패해 빠졌으면 자동 진행하지 않는다
     if not info["candidates"]:
         print("all candidate renders failed", file=sys.stderr)
         return 1
