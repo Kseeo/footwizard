@@ -5,10 +5,9 @@
        (접점 수는 후보를 모으는 데만 쓴다 -- 1등이 자주 옆면 평면을 고르기 때문.)
     2. 후보마다 그 방향으로 세운 뒤, 템플릿 점군(완성된 발 여러 개에서 만든
        정규화 점군)을 크기·회전·위치를 맞춰 가며 겹쳐 본다(ICP 유사 정합).
-    3. 정합 오차가 가장 작은 후보를 발바닥으로 보고, 정합된 템플릿의 아래 방향을
-       최종 방향으로 쓴다. 좌우 거울상 템플릿도 함께 시도한다.
-    4. 1등과 다른 방향 후보 대비 오차 비율로 확신도를 매긴다. 확신이 높으면
-       사람 확인 없이 쓰고, 낮으면 후보를 사람에게 보여준다.
+    3. 정합 오차가 작은 순으로 후보를 정렬한다. 1등이 발바닥 방향이다.
+       정합된 템플릿의 아래 방향을 최종 방향으로 쓴다. 좌우 거울상도 시도한다.
+    4. 1등과 다른 방향 후보 대비 오차 비율로 확신도를 매긴다.
 
 템플릿은 `scripts/build_sole_templates.py`로 만든다(길이 1, 발가락 +X, 발바닥 Y=0,
 몸통 위쪽 Y>0 -- 발목 위 점은 자세 차이가 커서 뺐다).
@@ -55,6 +54,16 @@ class SoleTemplates:
     def load(cls, path: str | Path = DEFAULT_TEMPLATES_PATH) -> "SoleTemplates":
         with np.load(path, allow_pickle=False) as z:
             return cls(names=[str(n) for n in z["names"]], points=z["points"].astype(np.float64))
+
+
+@dataclass(slots=True)
+class RankedDirection:
+    """`rank_sole_directions()`가 돌려주는 후보 하나(오차 오름차순 정렬)."""
+
+    direction: np.ndarray  #: 발바닥(아래) 방향 단위벡터.
+    relative_error: float  #: 정합 오차 / 발 길이(작을수록 좋음).
+    template: str  #: 가장 잘 맞은 템플릿 이름(거울상은 "~" 접미사).
+    source_index: int  #: 입력 `directions`에서의 원래 위치.
 
 
 @dataclass(slots=True)
@@ -134,43 +143,49 @@ def _mirrored(T: np.ndarray) -> np.ndarray:
     return T * np.array([1.0, 1.0, -1.0])
 
 
-def choose_sole_direction(
+def _template_variants(templates: SoleTemplates, exclude: tuple[str, ...]) -> list[tuple[str, np.ndarray]]:
+    variants: list[tuple[str, np.ndarray]] = []
+    for i, name in enumerate(templates.names):
+        if name in exclude:
+            continue
+        variants.append((name, templates.points[i]))
+        variants.append((name + "~", _mirrored(templates.points[i])))
+    return variants
+
+
+def rank_sole_directions(
     points: np.ndarray,
+    directions: list[np.ndarray] | np.ndarray,
     *,
     templates: SoleTemplates | None = None,
-    k: int = 10,
     exclude: tuple[str, ...] = (),
-) -> SoleChoice:
-    """발 크롭의 표면 점들(N, 3)에서 발바닥 방향을 템플릿 정합으로 고른다.
+) -> list[RankedDirection]:
+    """주어진 후보 방향들을 템플릿 정합 오차 순으로 정렬해 돌려준다.
 
     Args:
-        points: 발 표면 샘플 점(크롭 메쉬와 같은 좌표계). 중심은 내부에서 맞춘다.
+        points: 발 표면 샘플 점(N, 3). 중심은 내부에서 맞춘다.
+        directions: 후보 발바닥 방향들(단위벡터가 아니어도 됨).
         templates: 템플릿 묶음. 없으면 패키지 기본 파일을 읽는다.
-        k: 접점 수 기준으로 뽑을 후보 개수.
         exclude: 이 이름의 템플릿은 쓰지 않는다(평가 때 자기 자신을 빼기 위함).
 
-    Returns:
-        `SoleChoice`. `confident`가 False면 사람에게 후보를 보여주는 것이 안전하다.
+    Raises:
+        ValueError: 쓸 수 있는 템플릿이 없을 때.
     """
     if templates is None:
         templates = SoleTemplates.load()
+    temps = _template_variants(templates, exclude)
+    if not temps:
+        raise ValueError("발 템플릿이 없어 발바닥 방향을 정할 수 없습니다")
+
     Q = np.asarray(points, dtype=np.float64)
     Q = Q - Q.mean(axis=0)
-    axes = pca_axes(Q)
-    length0 = float(np.ptp(Q @ axes[:, 0]))
-    cands = find_sole_direction_candidates(Q, axes[:, 0], k=k)
+    length0 = float(np.ptp(Q @ pca_axes(Q)[:, 0]))
     tree = cKDTree(Q)
 
-    keep_idx = [i for i, n in enumerate(templates.names) if n not in exclude]
-    temps: list[tuple[str, np.ndarray]] = []
-    for i in keep_idx:
-        T = templates.points[i]
-        temps.append((templates.names[i], T))
-        temps.append((templates.names[i] + "~", _mirrored(T)))
-
-    results: list[tuple[float, np.ndarray, str, int]] = []  # (오차, 아래 방향, 이름, 후보 번호)
-    for ci, cand in enumerate(cands):
-        up, x_axis, origin, length = _candidate_frame(Q, cand.direction, length0)
+    ranked: list[RankedDirection] = []
+    for source_index, down in enumerate(directions):
+        down = np.asarray(down, dtype=np.float64)
+        up, x_axis, origin, length = _candidate_frame(Q, down, length0)
         coarse: list[tuple[float, float, np.ndarray, str, np.ndarray]] = []
         for sx in (1.0, -1.0):
             x = x_axis * sx
@@ -184,21 +199,48 @@ def choose_sole_direction(
             err, _, R, _ = _fit(tree, Q, T, length, R0, origin)
             if best_fit is None or err < best_fit[0]:
                 best_fit = (err, R, name)
-        if best_fit is None:  # 템플릿이 하나도 없으면 이 후보는 건너뛴다
-            continue
+        assert best_fit is not None  # temps가 비어 있지 않으므로 항상 채워진다
         err, R, name = best_fit
-        results.append((err, -R[:, 1], name, ci))
-    if not results:
-        raise ValueError("발 템플릿이 없어 발바닥 방향을 정할 수 없습니다")
+        out_down = -R[:, 1]
+        ranked.append(RankedDirection(
+            direction=out_down / np.linalg.norm(out_down), relative_error=float(err),
+            template=name, source_index=source_index,
+        ))
+    ranked.sort(key=lambda r: r.relative_error)
+    return ranked
 
-    results.sort(key=lambda r: r[0])
-    best_err, best_down, best_name, best_ci = results[0]
-    best_down = best_down / np.linalg.norm(best_down)
 
-    other = [r[0] for r in results[1:] if np.degrees(np.arccos(np.clip(r[1] @ best_down, -1, 1))) > _DISTINCT_DEG]
-    margin = float(min(other) / best_err) if other and best_err > 0 else 9.9
-    confident = best_err < AUTO_MAX_RELATIVE_ERROR and margin >= AUTO_MIN_MARGIN
+def assess_ranking(ranked: list[RankedDirection]) -> tuple[bool, float]:
+    """정렬된 결과에서 (확신 여부, 다른 방향 대비 비율)을 구한다."""
+    best = ranked[0]
+    others = [
+        r.relative_error for r in ranked[1:]
+        if np.degrees(np.arccos(np.clip(r.direction @ best.direction, -1, 1))) > _DISTINCT_DEG
+    ]
+    margin = float(min(others) / best.relative_error) if others and best.relative_error > 0 else 9.9
+    confident = best.relative_error < AUTO_MAX_RELATIVE_ERROR and margin >= AUTO_MIN_MARGIN
+    return confident, margin
+
+
+def choose_sole_direction(
+    points: np.ndarray,
+    *,
+    templates: SoleTemplates | None = None,
+    k: int = 10,
+    exclude: tuple[str, ...] = (),
+) -> SoleChoice:
+    """발 크롭의 표면 점들(N, 3)에서 발바닥 방향을 템플릿 정합으로 고른다.
+
+    접점 수로 후보 k개를 뽑고 `rank_sole_directions()`로 정렬한 1등을 쓴다.
+    `confident`가 False면 사람에게 후보를 보여주는 것이 안전하다.
+    """
+    Q = np.asarray(points, dtype=np.float64)
+    axis = pca_axes(Q - Q.mean(axis=0))[:, 0]
+    cands = find_sole_direction_candidates(Q - Q.mean(axis=0), axis, k=k)
+    ranked = rank_sole_directions(Q, [c.direction for c in cands], templates=templates, exclude=exclude)
+    confident, margin = assess_ranking(ranked)
+    best = ranked[0]
     return SoleChoice(
-        direction=best_down, confident=confident, relative_error=float(best_err),
-        margin=margin, template=best_name, candidate_index=int(best_ci),
+        direction=best.direction, confident=confident, relative_error=best.relative_error,
+        margin=margin, template=best.template, candidate_index=best.source_index,
     )
