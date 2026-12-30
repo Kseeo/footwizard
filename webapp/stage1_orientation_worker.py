@@ -1,4 +1,8 @@
-"""마법사 2단계 워커 -- 발을 크롭하고 방향 후보들을 미리보기 이미지로 저장한다.
+"""마법사 2단계 워커 -- 발을 크롭하고 방향 후보들을 계산한다.
+
+후보 미리보기 이미지는 사람이 골라야 할 때(확신 낮음)만 바로 그린다. 확신이
+높으면 생략하고, 사람이 "방향 다시 고르기"를 누르면 app.py가 `--render_only`로
+다시 띄워 그때 그린다.
 
 app.py가 3D 렌더링을 서버 본체와 분리하려고 매 요청마다 별도 프로세스로 띄운다.
 결과는 stdout에 JSON 한 줄로 출력(그 외 로그는 stderr).
@@ -51,16 +55,57 @@ def _render_preview(mesh: trimesh.Trimesh, out_path: Path) -> None:
     out_path.write_bytes(png)
 
 
+def _render_candidates(largest: trimesh.Trimesh, info: dict, job_dir: Path) -> bool:
+    """후보마다 미리보기를 그려 `info`에 채운다(실패한 후보는 뺀다). 전부 실패하면 False."""
+    rendered = []
+    for cand in info["candidates"]:
+        _write_progress(
+            job_dir, "rendering", "미리보기 렌더링 중...",
+            current=cand["index"] + 1, total=len(info["candidates"]),
+        )
+        try:
+            aligned = align_sole_down(largest, down_direction=np.array(cand["direction"]))
+            thumb_name = f"1a_cand{cand['index']}.png"
+            _render_preview(aligned, job_dir / thumb_name)
+        except Exception as exc:
+            print(f"candidate {cand['index']} render failed, skipping: {exc}", file=sys.stderr)
+            continue
+        rendered.append({**cand, "thumbnail": thumb_name})
+    if not rendered:
+        print("all candidate renders failed", file=sys.stderr)
+        return False
+    info["candidates"] = rendered
+    return True
+
+
+def _render_only(job_dir: Path, result_json: Path) -> int:
+    """이미 계산된 후보의 미리보기만 그린다(크롭/후보 계산은 다시 하지 않음)."""
+    info = json.loads(result_json.read_text(encoding="utf-8"))
+    cropped = trimesh.load(job_dir / info["cropped_file"], force="mesh", process=False)
+    focus_points = np.load(job_dir / "1a_focus_points.npy")
+    largest, _, _ = keep_foot_component(cropped, focus_points)
+    if not _render_candidates(largest, info, job_dir):
+        return 1
+    result_json.write_text(json.dumps(info), encoding="utf-8")
+    _write_progress(job_dir, "done", "완료")
+    return 0
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--input", required=True)
-    p.add_argument("--output_cropped", required=True)
+    p.add_argument("--input")
+    p.add_argument("--output_cropped")
     p.add_argument("--job_dir", required=True)
     # 웹앱이 5개씩 보여주며 "더 보기"로 재크롭 없이 넘기므로 10개를 미리 뽑아둔다.
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--result_json", required=True)
+    p.add_argument("--render_only", action="store_true", help="저장된 후보의 미리보기만 그린다")
     args = p.parse_args()
     job_dir = Path(args.job_dir)
+    if args.render_only:
+        return _render_only(job_dir, Path(args.result_json))
+    if not args.input or not args.output_cropped:
+        p.error("--input과 --output_cropped가 필요합니다")
 
     _write_progress(job_dir, "crop", "발 영역을 추출하는 중...")
     cropped_mesh, _, focus_points = crop_foot_mesh(args.input, return_focus_points=True)
@@ -97,32 +142,18 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 -- 템플릿 문제로 마법사 전체가 멈추지 않게
         print(f"template ranking failed, keep contact order: {exc}", file=sys.stderr)
 
-    info = {"cropped_file": out_cropped.name, "candidates": [], **recommendation}
-    for i, orig in enumerate(order):
-        cand = candidates[orig]
-        _write_progress(
-            job_dir, "rendering", "미리보기 렌더링 중...",
-            current=i + 1, total=len(candidates),
-        )
-        try:
-            aligned = align_sole_down(largest, down_direction=directions[orig])
-            thumb_name = f"1a_cand{i}.png"
-            _render_preview(aligned, job_dir / thumb_name)
-        except Exception as exc:
-            print(f"candidate {i} render failed, skipping: {exc}", file=sys.stderr)
-            continue
-        info["candidates"].append({
-            "index": i,
-            "contact_rank": orig + 1,
-            "score": cand.score,
-            "direction": directions[orig].tolist(),
-            "thumbnail": thumb_name,
-        })
-
-    if info["candidates"] and info["candidates"][0]["index"] != 0:
-        info["confident"] = False  # 추천 1등의 렌더가 실패해 빠졌으면 자동 진행하지 않는다
-    if not info["candidates"]:
-        print("all candidate renders failed", file=sys.stderr)
+    info = {
+        "cropped_file": out_cropped.name,
+        "candidates": [
+            {
+                "index": i, "contact_rank": orig + 1, "score": candidates[orig].score,
+                "direction": directions[orig].tolist(), "thumbnail": None,
+            }
+            for i, orig in enumerate(order)
+        ],
+        **recommendation,
+    }
+    if not info["confident"] and not _render_candidates(largest, info, job_dir):
         return 1
 
     Path(args.result_json).write_text(json.dumps(info), encoding="utf-8")

@@ -495,7 +495,7 @@ $("btnToStep2").onclick = async () => {
       try {
         await alignAndGoCut(candidates[0]);
       } catch (alignErr) {
-        setStep(2);
+        await showDirectionStep();
         setStatus("status2", (alignErr.error || "자동 정렬 실패, 후보에서 직접 골라 주세요"), true);
       }
       setStatus("status1", "");
@@ -531,10 +531,45 @@ async function loadOrientationCandidates(statusId) {
   candidatesRanked = !!data.template;
   candIndex = 0;
   visibleCount = Math.min(CAND_BATCH, candidates.length);
-  renderCandidate();
+  if (candidates[0].thumbnail) renderCandidate(); // 확신이 높으면 미리보기가 아직 없다
   updateRecropButton();
   setStatus(statusId, "");
   return data;
+}
+
+// 2단계를 보여준다. 확신이 높아 생략했던 후보 미리보기는 이때 처음 그린다.
+let previewLoad = null; // 진행 중인 렌더 요청(중복 요청 방지)
+async function showDirectionStep() {
+  setStep(2);
+  if (candidates[0].thumbnail || previewLoad) return;
+  const forJob = jobId;
+  const buttons = ["candPrev", "candNext", "btnRecrop", "btnToStep3"].map($);
+  buttons.forEach((b) => { b.disabled = true; });
+  $("candImg").removeAttribute("src");
+  $("candScore").textContent = "";
+  $("candDots").innerHTML = "";
+  setStatus("status2", "방향 후보 미리보기를 그리는 중...");
+  const stopPolling = pollProgress(`/api/stage1_orientation_progress/${forJob}`, "status2", "");
+  let error = "";
+  try {
+    previewLoad = postJSON(`/api/render_candidates/${forJob}`, {});
+    const data = await previewLoad;
+    if (jobId === forJob) {
+      candidates = data.candidates;
+      candIndex = 0;
+      visibleCount = Math.min(CAND_BATCH, candidates.length);
+    }
+  } catch (err) {
+    error = err.error || "미리보기 렌더링 실패";
+  } finally {
+    previewLoad = null;
+    stopPolling();
+    $("btnRecrop").disabled = false;
+  }
+  if (jobId !== forJob) return; // 그리는 동안 새 작업을 시작했으면 화면을 건드리지 않는다
+  if (candidates[0].thumbnail) renderCandidate();
+  updateRecropButton();
+  setStatus("status2", error, !!error);
 }
 
 function updateRecropButton() {
@@ -566,6 +601,7 @@ $("candNext").onclick = () => { if (candIndex < visibleCount - 1) { candIndex++;
 
 $("btnRecrop").onclick = async () => {
   const btn = $("btnRecrop");
+  if (!candidates[0].thumbnail) { await showDirectionStep(); return; } // 미리보기 렌더가 실패했던 경우 다시 시도
   // 아직 안 보여준 후보가 남아있으면 재크롭 없이 그냥 더 보여준다.
   if (visibleCount < candidates.length) {
     candIndex = visibleCount;
@@ -575,7 +611,7 @@ $("btnRecrop").onclick = async () => {
     return;
   }
   setBusy(btn, true);
-  try { await loadOrientationCandidates(); }
+  try { await loadOrientationCandidates(); await showDirectionStep(); }
   catch (err) { setStatus("status2", (err.error || "재크롭 실패"), true); }
   setBusy(btn, false, "다른 후보 더 보기(재크롭)");
 };
@@ -608,7 +644,7 @@ $("btnToStep3").onclick = async () => {
   setBusy(btn, false, "이 방향으로 선택");
 };
 
-$("btnBackTo2").onclick = () => setStep(2);
+$("btnBackTo2").onclick = showDirectionStep;
 
 // ---------- 3단계: three.js 절단 미리보기 ----------
 let scene, camera, renderer, controls, cutPlaneMesh, loadedMesh, floorGrid;

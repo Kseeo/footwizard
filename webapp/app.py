@@ -160,6 +160,33 @@ def api_stage1_orientation(job_id):
         return jsonify(error=str(e)), 500
 
 
+@app.route("/api/render_candidates/<job_id>", methods=["POST"])
+def api_render_candidates(job_id):
+    """방향 후보 미리보기를 뒤늦게 그린다 -- 확신이 높아 생략했는데 사람이 방향을
+    다시 고르려 할 때 부른다. 진행상황은 stage1_orientation_progress로 폴링."""
+    try:
+        d = job_dir(job_id)
+        result_json = d / "1a_orientation_result.json"
+        if not result_json.exists():
+            return jsonify(error="방향 후보 계산 결과가 없습니다"), 400
+        (d / "1a_progress.json").unlink(missing_ok=True)
+        cmd = _stage1_orientation_worker_cmd() + [
+            "--render_only", "--job_dir", str(d), "--result_json", str(result_json),
+        ]
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600,
+        )
+        if proc.returncode != 0:
+            log = f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}"
+            return jsonify(error="방향 후보 미리보기 렌더링에 실패했습니다", log=log), 500
+        return jsonify(**json.loads(result_json.read_text(encoding="utf-8")))
+    except subprocess.TimeoutExpired:
+        return jsonify(error="미리보기 렌더링 시간 초과(10분)"), 500
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        return jsonify(error=str(e)), 500
+
+
 @app.route("/api/stage1_orientation_progress/<job_id>", methods=["GET"])
 def api_stage1_orientation_progress(job_id):
     """위 라우트가 처리 중일 때 폴링용. 아직 파일이 없으면(워커가 막 시작해서
